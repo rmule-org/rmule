@@ -18,7 +18,7 @@
 
 ## Overview
 
-**rMule** is a modern eD2K and Kademlia2 (Kad) peer-to-peer client designed around a clean **frontend/backend split architecture**:
+**rMule** is a modern eD2K and Kademlia2 (Kad) peer-to-peer client built upon the architecture, protocol design, and desktop workflow of **[aMule](https://www.amule.org/)** and **[eMule](https://www.emule-project.com/)**, reimplemented in **Rust** with a **GPUI Kit** desktop frontend and a lightweight headless daemon (`rmuled`) with targeted modernizations:
 
 - **`rmuled`** — Ultra-lightweight headless P2P daemon (~1.6 MB binary, ~5 MB RSS) with zero GUI dependencies.
 - **`rmule`** — GPU-accelerated desktop client built with [GPUI Kit](https://crates.io/crates/gpui-kit) and native system tray support on **macOS**, **Windows**, and **Linux** (including an **Only rmuled** mode to exit the GUI while keeping transfers running in the background).
@@ -95,6 +95,10 @@ rMule stores its configuration in native TOML format (`rmule.toml`):
 - **macOS**: `~/Library/Application Support/rMule/rmule.toml`
 - **Windows**: `%APPDATA%\rMule\rmule.toml`
 - **Linux**: `~/.config/rmule/rmule.toml` (or `~/.rmule/rmule.toml`)
+
+## Acknowledgments
+
+rMule is deeply inspired by and built upon the work of **[aMule](https://www.amule.org/)** and **[eMule](https://www.emule-project.com/)**. Most of rMule's eD2K/Kademlia2 protocol behavior, data compatibility, and user experience directly follow aMule's design, with adjustments for Rust, GPUI Kit, RMDF v1.2 storage, native TOML configuration, CLI/MCP automation, and lightweight headless operation. Huge thanks to the aMule and eMule developers and community for decades of open-source P2P engineering.
 
 ## License
 
