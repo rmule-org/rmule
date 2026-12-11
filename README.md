@@ -45,8 +45,8 @@
 
 | Platform | Architecture | Package | Minimum OS / Runtime Requirements |
 | :--- | :--- | :--- | :--- |
-| **macOS** | Apple Silicon (`arm64`) | `rmule-macos-arm64.tar.gz` | macOS 11.0 (Big Sur)+ with Metal |
-| **macOS** | Intel (`x64`) | `rmule-macos-x64.tar.gz` | macOS 11.0 (Big Sur)+ with Metal |
+| **macOS** | Apple Silicon (`arm64`) | `rmule-macos-arm64.dmg` | macOS 11.0 (Big Sur)+ with Metal |
+| **macOS** | Intel (`x64`) | `rmule-macos-x64.dmg` | macOS 11.0 (Big Sur)+ with Metal |
 | **Windows** | 64-bit (`x64`) | `rmule-windows-x64.zip` | Windows 10 (1809+) / Windows 11 (DirectX 11 + DirectWrite) |
 | **Windows** | 32-bit (`x86`) | `rmule-windows-x86.zip` | Windows 10 (1809+) / Windows 11 (DirectX 11 + DirectWrite) |
 | **Linux (Desktop)** | 64-bit (`x64`) | `rmule-linux-x64.tar.gz` | Wayland or X11 with Vulkan driver, glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora, Arch) |

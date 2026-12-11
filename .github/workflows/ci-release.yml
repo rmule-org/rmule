@@ -23,14 +23,14 @@ jobs:
             os: macos-latest
             target: aarch64-apple-darwin
             artifact: rmule-macos-arm64
-            archive: tar.gz
+            archive: dmg
             gui: true
             run_tests: true
           - name: macOS (Intel x64)
             os: macos-latest
             target: x86_64-apple-darwin
             artifact: rmule-macos-x64
-            archive: tar.gz
+            archive: dmg
             gui: true
             run_tests: false
           - name: Windows (x64)
@@ -108,8 +108,21 @@ jobs:
         if: matrix.gui == true
         run: cargo build --release --locked --target ${{ matrix.target }} --bin rmule
 
-      - name: Package release archive (Unix)
-        if: runner.os != 'Windows'
+      - name: Package release DMG (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          chmod +x packaging/macos/create_dmg.sh
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ -z "$VERSION" ] || [ "$VERSION" = "main" ]; then VERSION="0.1.0"; fi
+          ./packaging/macos/create_dmg.sh \
+            "target/${{ matrix.target }}/release" \
+            "assets/rmule-app-icon.png" \
+            "dist/${{ matrix.artifact }}.dmg" \
+            "$VERSION"
+
+      - name: Package release archive (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           STAGE="dist/${{ matrix.artifact }}"
@@ -119,11 +132,9 @@ jobs:
           if [ "${{ matrix.gui }}" = "true" ]; then
             cp "target/${{ matrix.target }}/release/rmule" "$STAGE/"
             cp "assets/rmule-app-icon.png" "$STAGE/"
-            if [ "${{ runner.os }}" = "Linux" ]; then
-              cp "packaging/linux/org.rmule.rMule.desktop" "$STAGE/"
-              cp "packaging/linux/install.sh" "$STAGE/"
-              chmod +x "$STAGE/install.sh"
-            fi
+            cp "packaging/linux/org.rmule.rMule.desktop" "$STAGE/"
+            cp "packaging/linux/install.sh" "$STAGE/"
+            chmod +x "$STAGE/install.sh"
           fi
           tar -C dist -czf "dist/${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
 
