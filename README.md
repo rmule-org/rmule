@@ -41,6 +41,19 @@
   - Native `rmule.toml` configuration and authenticated remote TCP RPC (`rmuled --listen` / `rmule --remote`).
   - Built-in **Model Context Protocol (MCP)** JSON-RPC 2.0 stdio server (`rmuled --mcp`) and agent skill in [`skills/rmule-cli/SKILL.md`](skills/rmule-cli/SKILL.md).
 
+## System Requirements & Release Packages
+
+| Platform | Architecture | Package | Minimum OS / Runtime Requirements |
+| :--- | :--- | :--- | :--- |
+| **macOS** | Apple Silicon (`arm64`) | `rmule-macos-arm64.tar.gz` | macOS 11.0 (Big Sur)+ with Metal |
+| **macOS** | Intel (`x64`) | `rmule-macos-x64.tar.gz` | macOS 11.0 (Big Sur)+ with Metal |
+| **Windows** | 64-bit (`x64`) | `rmule-windows-x64.zip` | Windows 10 (1809+) / Windows 11 (DirectX 11 + DirectWrite) |
+| **Windows** | 32-bit (`x86`) | `rmule-windows-x86.zip` | Windows 10 (1809+) / Windows 11 (DirectX 11 + DirectWrite) |
+| **Linux (Desktop)** | 64-bit (`x64`) | `rmule-linux-x64.tar.gz` | Wayland or X11 with Vulkan driver, glibc 2.35+ (Ubuntu 22.04+, Debian 12+, Fedora, Arch) |
+| **Linux (CLI / Headless)** | 64-bit (`x64`) | `rmule-linux-x64-cli.tar.gz` | Any 64-bit Linux (kernel 3.2+, static musl build, **zero external runtime dependencies** — ideal for servers, Docker, and NAS) |
+
+> **Note:** Desktop archives for macOS, Windows, and Linux already include `rmule` (GUI), `rmuled` (headless daemon), and `rmule-cli`. A dedicated headless CLI-only archive is provided exclusively for 64-bit Linux (`rmuled` + `rmule-cli`).
+
 ## Building from Source
 
 ### Prerequisites
