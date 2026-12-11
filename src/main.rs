@@ -223,7 +223,7 @@ mod macos_shell {
     use std::sync::atomic::{AtomicPtr, Ordering};
 
     const APP_ICON_PNG: &[u8] = include_bytes!("../assets/rmule-app-icon.png");
-    const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/rmule-icon-96.png");
+    const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/rmule-tray-96.png");
 
     static STATUS_MENU_ITEM: AtomicPtr<Object> = AtomicPtr::new(std::ptr::null_mut());
     static DEFAULT_IPC: OnceLock<IpcClient> = OnceLock::new();
@@ -391,7 +391,7 @@ mod macos_shell {
                 let img: id = msg_send![class!(NSImage), alloc];
                 let img: id = msg_send![img, initWithData: data];
                 if img != nil {
-                    let _: () = msg_send![img, setSize: NSSize::new(18.0, 18.0)];
+                    let _: () = msg_send![img, setSize: NSSize::new(21.0, 21.0)];
                     let _: () = msg_send![button, setImage: img];
                 }
                 let tooltip = NSString::alloc(nil).init_str("rMule — eD2K / Kad Client");
@@ -462,7 +462,7 @@ mod linux_shell {
     use std::sync::OnceLock;
     use std::sync::mpsc::Sender;
 
-    const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/rmule-icon-96.png");
+    const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/rmule-tray-96.png");
     static TRAY_TX: OnceLock<Sender<TrayCommand>> = OnceLock::new();
 
     extern "C" fn on_open(_item: *mut c_void, _data: *mut c_void) {
