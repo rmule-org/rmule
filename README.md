@@ -34,7 +34,7 @@
   - Sortable download columns (`File Name`, `Size`, `Completed`, `Speed`, `Progress`, `Sources`, `Priority`, `Status`, `Remaining`), inline expandable source trees, and a bottom `File Sources` / `Uploads` / `Details & Chunks` inspector showing peer names, versions, origins, available part bars, and remote filename mismatch warnings.
   - Full right-click context menus (`Resume/Pause`, `Priority`, `Category`, `Copy eD2K Link`, `Copy Magnet URI`, `File Details`, `Client Details`, `Add to Friends`, `Send Message`, `Drop Source`, `Clear Completed`).
 - **Crash-Safe Storage (RMDF v1.2) & Disk Guard**
-  - Atomic `.rmdl` + `.rmpart` native transfer storage with timed durable flushes, configurable write coalescing, MD4 chunk verification, and automatic low-disk-space protection.
+  - Atomic `.rmdl` + `.rmpart` native transfer storage with timed durable flushes, configurable write coalescing, MD4 chunk verification, and automatic low-disk-space protection. See the [RMDF v1.2 Storage Protocol Specification](docs/rmdf-protocol.md).
 - **Read-Only aMule Migration**
   - Non-destructive import of existing aMule profiles (`server.met`, `*.part.met`, `known.met`, `nodes.dat`, `clients.met`, `cancelled.met`, `emfriends.met`, `ipfilter.dat`).
 - **Remote RPC & MCP Automation**
