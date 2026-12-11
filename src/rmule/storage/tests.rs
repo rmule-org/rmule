@@ -1,0 +1,342 @@
+use super::bitmap::{ED2K_BLOCK_SIZE, RmdfChunkState, TransferBitmap};
+use super::crc32c::crc32c;
+use super::part_store::PartStore;
+use super::rmdf::{
+    CachedPeer, RmdfError, RmdlSnapshot, decode_rmdl, encode_rmdl, load_rmdl, load_rmdl_directory,
+    save_rmdl_atomic,
+};
+use crate::rmule::amule;
+use crate::rmule::ed2k;
+use crate::rmule::model::{DownloadStatus, ED2K_CHUNK_SIZE, GapRange, Priority};
+use std::io::Cursor;
+use std::net::Ipv4Addr;
+
+#[test]
+fn test_crc32c_iscsi_standard_vector() {
+    // RFC 3720 / Castagnoli check value for "123456789" is 0xE3069283
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+}
+
+#[test]
+fn test_bitmap_large_file_compact_footprint() {
+    // 10 GiB file should use < 8 KiB total for chunk + block bitmaps
+    let size_10gib = 10u64 * 1024 * 1024 * 1024;
+    let bm = TransferBitmap::new(size_10gib);
+    assert_eq!(bm.chunk_count, 1104);
+    assert!(bm.chunk_bits.len() + bm.block_bits.len() < 8 * 1024);
+}
+
+#[test]
+fn test_bitmap_amule_gaps_lossless_roundtrip_non_aligned() {
+    let file_size = ED2K_CHUNK_SIZE * 2 + 500_000;
+    // Arbitrary non-180KiB-aligned aMule gaps
+    let orig_gaps = vec![
+        GapRange {
+            start: 12_345,
+            end: 300_000,
+        },
+        GapRange {
+            start: ED2K_CHUNK_SIZE + 50_000,
+            end: ED2K_CHUNK_SIZE + 1_234_567,
+        },
+        GapRange {
+            start: file_size - 777,
+            end: file_size - 1,
+        },
+    ];
+
+    let bm = TransferBitmap::from_amule_gaps(file_size, &orig_gaps);
+    assert!(!bm.residual_spans.is_empty());
+
+    let missing: u64 = orig_gaps.iter().map(|g| g.end - g.start + 1).sum();
+    assert_eq!(bm.completed_bytes(), file_size - missing);
+
+    let roundtrip_gaps = bm.to_amule_gaps();
+    assert_eq!(roundtrip_gaps, orig_gaps);
+
+    // Completing the remaining missing intervals should collapse all residual spans to 0!
+    let mut filled = bm;
+    for g in &orig_gaps {
+        filled.add_downloaded_range(g.start, g.end + 1);
+    }
+    assert!(filled.residual_spans.is_empty());
+    assert_eq!(filled.completed_bytes(), file_size);
+    assert_eq!(filled.completed_block_count(), filled.block_count);
+    assert_eq!(filled.chunk_state(0), RmdfChunkState::Unverified);
+    assert_eq!(filled.chunk_state(1), RmdfChunkState::Unverified);
+    assert_eq!(filled.chunk_state(2), RmdfChunkState::Unverified);
+}
+
+#[test]
+fn test_rmdl_encode_decode_and_corruption_detection() {
+    let mut bm = TransferBitmap::new(ED2K_CHUNK_SIZE * 3 + 123_456);
+    bm.mark_chunk_verified(0);
+    bm.mark_block_done(53);
+    bm.add_downloaded_range(ED2K_CHUNK_SIZE * 2 + 100, ED2K_CHUNK_SIZE * 2 + 50_000);
+
+    let snap = RmdlSnapshot {
+        flags: 0,
+        status: DownloadStatus::Downloading,
+        priority: Priority::High,
+        category: 2,
+        file_size: bm.file_size,
+        ed2k_md4: ed2k::md4_digest(b"rmdf-test-file"),
+        created_at: 1_700_000_000,
+        updated_at: 1_700_000_500,
+        last_seen_complete: 1_700_000_400,
+        transferred_bytes: 12_345_678,
+        file_name: "Linux-Distro-2026.iso".to_string(),
+        target_dir: "/tmp/incoming".to_string(),
+        file_type: "Iso".to_string(),
+        part_file_alias: Some("001.part".to_string()),
+        aich_hash: Some("AICHROOT123456".to_string()),
+        blake3_root: Some([0x5Au8; 32]),
+        ed2k_part_hashes: vec![[1u8; 16], [2u8; 16], [3u8; 16], [4u8; 16]],
+        blake3_chunk_hashes: vec![[9u8; 32]; 4],
+        bitmap: bm,
+        cached_peers: vec![CachedPeer {
+            ip: Ipv4Addr::new(91, 208, 184, 143),
+            port: 4662,
+            flags: 1,
+            last_seen: 1_700_000_450,
+        }],
+        raw_tags: vec![("origin".to_string(), "test".to_string())],
+    };
+
+    let bytes = encode_rmdl(&snap).expect("encode rmdl");
+    let decoded = decode_rmdl(&bytes).expect("decode rmdl");
+    assert_eq!(decoded.file_name, snap.file_name);
+    assert_eq!(decoded.ed2k_md4, snap.ed2k_md4);
+    assert_eq!(decoded.bitmap, snap.bitmap);
+    assert_eq!(decoded.cached_peers, snap.cached_peers);
+    assert_eq!(decoded.blake3_root, snap.blake3_root);
+    assert_eq!(decoded.ed2k_part_hashes, snap.ed2k_part_hashes);
+
+    // Flip 1 bit -> CRC32C must catch corruption immediately
+    let mut corrupted = bytes.clone();
+    corrupted[10] ^= 0x01;
+    let err = decode_rmdl(&corrupted).unwrap_err();
+    assert!(matches!(err, RmdfError::ChecksumMismatch(_, _, _)));
+}
+
+#[test]
+fn test_atomic_save_and_stale_tmp_cleanup() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let snap = RmdlSnapshot {
+        flags: 0,
+        status: DownloadStatus::Waiting,
+        priority: Priority::Normal,
+        category: 0,
+        file_size: 500_000,
+        ed2k_md4: ed2k::md4_digest(b"atomic-save"),
+        created_at: 100,
+        updated_at: 100,
+        last_seen_complete: 0,
+        transferred_bytes: 0,
+        file_name: "sample.bin".to_string(),
+        target_dir: String::new(),
+        file_type: "Any".to_string(),
+        part_file_alias: None,
+        aich_hash: None,
+        blake3_root: None,
+        ed2k_part_hashes: Vec::new(),
+        blake3_chunk_hashes: Vec::new(),
+        bitmap: TransferBitmap::new(500_000),
+        cached_peers: Vec::new(),
+        raw_tags: Vec::new(),
+    };
+
+    let rmdl_path = tmp.path().join(snap.rmdl_file_name());
+    save_rmdl_atomic(&rmdl_path, &snap).expect("atomic save");
+    // Simulate a stale .rmdl.tmp left behind after sudden power loss
+    let stale_tmp = tmp.path().join("DEADBEEF.rmdl.tmp");
+    std::fs::write(&stale_tmp, b"partial-junk").expect("write stale tmp");
+
+    let (loaded, warnings) = load_rmdl_directory(tmp.path());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(loaded.len(), 1);
+    assert_eq!(loaded[0].1.file_name, "sample.bin");
+    assert!(!stale_tmp.exists(), "stale .rmdl.tmp should be cleaned up");
+}
+
+#[test]
+fn test_part_store_write_verify_rescue_and_finalize() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let temp_dir = tmp.path().join("Temp");
+    let incoming_dir = tmp.path().join("Incoming");
+
+    // Create a 400 KiB payload (3 eD2K blocks inside 1 chunk)
+    let payload: Vec<u8> = (0..(ED2K_BLOCK_SIZE as usize * 2 + 30_000))
+        .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+        .collect();
+    let (root_md4, part_hashes, file_size) =
+        ed2k::compute_ed2k_hash_reader(Cursor::new(&payload)).expect("ed2k hash");
+
+    let mut snap = RmdlSnapshot {
+        flags: 0,
+        status: DownloadStatus::Downloading,
+        priority: Priority::Normal,
+        category: 0,
+        file_size,
+        ed2k_md4: root_md4,
+        created_at: 1000,
+        updated_at: 1000,
+        last_seen_complete: 0,
+        transferred_bytes: 0,
+        file_name: "verified_output.bin".to_string(),
+        target_dir: incoming_dir.display().to_string(),
+        file_type: "Any".to_string(),
+        part_file_alias: None,
+        aich_hash: None,
+        blake3_root: None,
+        ed2k_part_hashes: part_hashes,
+        blake3_chunk_hashes: Vec::new(),
+        bitmap: TransferBitmap::new(file_size),
+        cached_peers: Vec::new(),
+        raw_tags: Vec::new(),
+    };
+
+    let mut store = PartStore::open(&temp_dir, &snap).expect("open PartStore");
+    // Write block 0 and flush durably
+    store
+        .write_block(0, &payload[..ED2K_BLOCK_SIZE as usize], &mut snap)
+        .expect("write block 0");
+    store.flush_durable(&mut snap).expect("flush durable");
+
+    // Simulate power loss after writing blocks 1 & 2 to .rmpart WITHOUT saving .rmdl!
+    let stale_snap = load_rmdl(store.rmdl_path()).expect("load older .rmdl");
+    store
+        .write_block(
+            1,
+            &payload[ED2K_BLOCK_SIZE as usize..(ED2K_BLOCK_SIZE as usize * 2)],
+            &mut snap,
+        )
+        .expect("write block 1");
+    store
+        .write_block(2, &payload[(ED2K_BLOCK_SIZE as usize * 2)..], &mut snap)
+        .expect("write block 2");
+    store.flush_data_only().expect("flush data to .rmpart");
+
+    // Re-open with stale_snap (bitmap thinks only block 0 exists) and run crash-tail rescue!
+    let mut recovered_snap = stale_snap;
+    assert_eq!(recovered_snap.bitmap.completed_block_count(), 1);
+    let rescued = store
+        .rescue_completed_chunks(&mut recovered_snap)
+        .expect("rescue chunks");
+    assert_eq!(rescued, 1);
+    assert_eq!(recovered_snap.bitmap.chunk_state(0), RmdfChunkState::Verified);
+    assert_eq!(recovered_snap.bitmap.completed_bytes(), file_size);
+
+    // Finalize into IncomingDir
+    let final_path = store
+        .finalize(&mut recovered_snap, &incoming_dir)
+        .expect("finalize");
+    assert_eq!(final_path, incoming_dir.join("verified_output.bin"));
+    assert_eq!(std::fs::read(&final_path).expect("read final"), payload);
+    assert!(!temp_dir.join(recovered_snap.rmdl_file_name()).exists());
+    assert!(!temp_dir.join(recovered_snap.rmpart_file_name()).exists());
+}
+
+#[test]
+fn test_amule_part_met_migration_to_native_rmdl() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let amule_dir = tmp.path().join("amule_old");
+    let rmule_temp = tmp.path().join("rmule_temp");
+
+    amule::generate_sample_amule_dir(&amule_dir).expect("gen sample amule");
+    let imported = amule::import_amule_directory(&amule_dir, 1);
+    assert_eq!(imported.downloads.len(), 3);
+
+    for dl in &imported.downloads {
+        let snap = RmdlSnapshot::from_download_item(dl, true);
+        let dest = rmule_temp.join(snap.rmdl_file_name());
+        save_rmdl_atomic(&dest, &snap).expect("save migrated rmdl");
+    }
+
+    let (reloaded, warnings) = load_rmdl_directory(&rmule_temp);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(reloaded.len(), 3);
+
+    for (_, snap) in reloaded {
+        let orig = imported
+            .downloads
+            .iter()
+            .find(|d| d.file_hash == snap.ed2k_md4)
+            .expect("matching migrated task");
+        assert_eq!(snap.file_name, orig.file_name);
+        assert_eq!(snap.file_size, orig.file_size);
+        assert_eq!(snap.bitmap.completed_bytes(), orig.completed_bytes);
+        assert_eq!(snap.bitmap.to_amule_gaps(), orig.gaps);
+    }
+}
+
+#[test]
+fn test_part_store_timed_and_chunk_durable_flush() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let temp_dir = tmp.path().join("temp");
+    let data = vec![0x42u8; 400_000];
+    let hash = ed2k::md4_digest(&data);
+    let mut snap = RmdlSnapshot {
+        flags: 0,
+        status: DownloadStatus::Downloading,
+        priority: Priority::Normal,
+        category: 0,
+        file_size: data.len() as u64,
+        ed2k_md4: hash,
+        created_at: 1000,
+        updated_at: 1000,
+        last_seen_complete: 0,
+        transferred_bytes: 0,
+        file_name: "timed_flush.bin".to_string(),
+        target_dir: temp_dir.display().to_string(),
+        file_type: "Any".to_string(),
+        part_file_alias: None,
+        aich_hash: None,
+        blake3_root: None,
+        ed2k_part_hashes: Vec::new(),
+        blake3_chunk_hashes: Vec::new(),
+        bitmap: TransferBitmap::new(data.len() as u64),
+        cached_peers: Vec::new(),
+        raw_tags: Vec::new(),
+    };
+    let mut store = PartStore::open(&temp_dir, &snap).expect("open store");
+    store.set_durable_flush_interval(std::time::Duration::from_millis(40));
+
+    // Not dirty -> no flush
+    assert!(!store.maybe_flush_durable(&mut snap).expect("no-op flush"));
+
+    // Write partial slice -> not yet elapsed 40ms -> deferred in memory
+    store
+        .write_slice(0, &data[..16_384], &mut snap)
+        .expect("write slice");
+    assert!(store.is_dirty());
+    assert!(!store.maybe_flush_durable(&mut snap).expect("deferred flush"));
+
+    // Wait past 40ms -> timed durable flush fires automatically
+    std::thread::sleep(std::time::Duration::from_millis(55));
+    assert!(store.maybe_flush_durable(&mut snap).expect("timed flush"));
+    assert!(!store.is_dirty());
+    assert!(store.rmdl_path().is_file());
+
+    // Complete the entire single chunk -> chunk-boundary durable flush fires immediately even before 40ms
+    store.set_durable_flush_interval(std::time::Duration::from_secs(60));
+    store
+        .write_slice(16_384, &data[16_384..], &mut snap)
+        .expect("write remainder");
+    assert!(store.maybe_flush_durable(&mut snap).expect("chunk-boundary flush"));
+    assert!(!store.is_dirty());
+}
+
+#[test]
+fn test_disk_space_guard_threshold() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let free = crate::rmule::storage::platform::available_disk_space_bytes(tmp.path())
+        .expect("available disk space");
+    assert!(free > 0);
+    // 1 MiB threshold should pass on any normal volume
+    assert!(crate::rmule::storage::platform::check_disk_space_guard(tmp.path(), 1).is_ok());
+    // Absurdly huge threshold (1 billion MiB ~ 1 PiB) must trip the guard
+    let err = crate::rmule::storage::platform::check_disk_space_guard(tmp.path(), 1_000_000_000)
+        .expect_err("expected disk guard to trip");
+    assert!(err.contains("Disk space protection active"));
+}

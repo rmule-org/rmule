@@ -1,0 +1,201 @@
+use super::*;
+use crate::rmule::config;
+use crate::rmule::ed2k;
+use crate::rmule::model::{ChunkState, encode_hex_upper};
+use std::io::Cursor;
+
+#[test]
+fn test_rfc1320_md4_vectors() {
+    assert_eq!(
+        encode_hex_upper(&ed2k::md4_digest(b"")),
+        "31D6CFE0D16AE931B73C59D7E0C089C0"
+    );
+    assert_eq!(
+        encode_hex_upper(&ed2k::md4_digest(b"a")),
+        "BDE52CB31DE33E46245E05FBDBD6FB24"
+    );
+    assert_eq!(
+        encode_hex_upper(&ed2k::md4_digest(b"abc")),
+        "A448017AAF21D8525FC10AE87AA6729D"
+    );
+    assert_eq!(
+        encode_hex_upper(&ed2k::md4_digest(b"message digest")),
+        "D9130A8164549FE818874806E1C7014B"
+    );
+    assert_eq!(
+        encode_hex_upper(&ed2k::md4_digest(b"abcdefghijklmnopqrstuvwxyz")),
+        "D79E1C308AA5BBCDEEA8ED63DF412DA9"
+    );
+}
+
+#[test]
+fn test_ed2k_link_parsing_and_formatting() {
+    let raw = "ed2k://|file|Ubuntu%2024.04.iso|104857600|31D6CFE0D16AE931B73C59D7E0C089C0|h=ABCDEF123456|/";
+    let parsed = ed2k::parse_ed2k_link(raw).expect("valid file link");
+    match parsed {
+        ed2k::Ed2kLink::File {
+            name,
+            size,
+            hash,
+            aich_hash,
+            ..
+        } => {
+            assert_eq!(name, "Ubuntu 24.04.iso");
+            assert_eq!(size, 104_857_600);
+            assert_eq!(encode_hex_upper(&hash), "31D6CFE0D16AE931B73C59D7E0C089C0");
+            assert_eq!(aich_hash.as_deref(), Some("ABCDEF123456"));
+            let formatted = ed2k::format_file_link(&name, size, &hash, aich_hash.as_deref());
+            assert_eq!(formatted, raw);
+        }
+        other => panic!("unexpected variant: {other:?}"),
+    }
+
+    let srv = ed2k::parse_ed2k_link("ed2k://|server|5.45.85.226|6584|/").expect("server link");
+    assert_eq!(
+        srv,
+        ed2k::Ed2kLink::Server {
+            ip: "5.45.85.226".to_string(),
+            port: 6584
+        }
+    );
+}
+
+#[test]
+fn test_ed2k_chunk_hash_single_and_multi() {
+    let data = b"hello ed2k hashing";
+    let (root, parts, size) = ed2k::compute_ed2k_hash_reader(Cursor::new(data)).unwrap();
+    assert_eq!(size, data.len() as u64);
+    assert!(parts.is_empty());
+    assert_eq!(root, ed2k::md4_digest(data));
+}
+
+#[test]
+fn test_rmule_conf_roundtrip() {
+    let cfg = RMuleConfig {
+        nick: "rMule Native".to_string(),
+        tcp_port: 5662,
+        udp_port: 5672,
+        ..RMuleConfig::default()
+    };
+    let text = config::format_rmule_conf(&cfg);
+    assert!(text.contains("[rMule]"));
+    let parsed = config::parse_ini_conf(&text);
+    assert_eq!(parsed.nick, "rMule Native");
+    assert_eq!(parsed.tcp_port, 5662);
+    assert_eq!(parsed.udp_port, 5672);
+}
+
+#[test]
+fn test_sample_amule_directory_full_roundtrip() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_sample_amule_dir(tmp.path()).expect("generate sample aMule dir");
+
+    let imported = import_amule_directory(tmp.path(), 100);
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert!(!imported.report.config_loaded);
+    assert!(imported.report.identity_loaded);
+    assert_eq!(imported.servers.len(), 6); // 4 from server.met + 2 from staticservers.dat
+    assert_eq!(imported.report.static_servers_imported, 2);
+    assert_eq!(imported.downloads.len(), 3);
+    assert_eq!(imported.known_files.len(), 3);
+    assert_eq!(imported.aich_hashsets.len(), 2);
+    assert_eq!(imported.kad_nodes.len(), 12);
+    assert_eq!(imported.credits.len(), 3);
+    assert!(imported.credits[0].score_ratio() > 1.0);
+    assert_eq!(imported.cancelled_hashes.len(), 2);
+    assert_eq!(imported.friends.len(), 2);
+    assert_eq!(imported.shared_dirs.len(), 2);
+    assert_eq!(imported.server_urls.len(), 2);
+    assert_eq!(imported.ip_filter_rules.len(), 4);
+    let ident = imported.identity.as_ref().unwrap();
+    assert!(ident.has_rsa_private_key);
+    assert_eq!(ident.rsa_key_bytes, 256);
+    assert!(imported.config.is_none());
+
+    assert_eq!(imported.servers[0].name, "eMule Security");
+    assert_eq!(imported.servers[0].ip, Ipv4Addr::new(5, 45, 85, 226));
+    assert_eq!(imported.servers[0].port, 6584);
+    assert_eq!(imported.servers[0].users, 142_850);
+    assert_eq!(imported.servers[0].files, 21_450_320);
+
+    let dl1 = &imported.downloads[0];
+    assert_eq!(dl1.file_name, "Ubuntu-24.04-Desktop-Minimal-Archive.iso");
+    assert_eq!(dl1.gaps.len(), 3);
+    let chunks = dl1.chunk_states();
+    assert_eq!(chunks.len(), 15);
+    assert_eq!(chunks[0], ChunkState::Complete);
+    assert_eq!(chunks[3], ChunkState::Missing);
+    assert_eq!(chunks[8], ChunkState::Partial);
+    assert!(dl1.progress() > 0.5 && dl1.progress() < 0.8);
+
+    let single_srv = import_single_file(&tmp.path().join("server.met"), 1);
+    assert_eq!(single_srv.servers.len(), 4);
+
+    let single_part = import_single_file(&tmp.path().join("Temp/002.part.met"), 1);
+    assert_eq!(single_part.downloads.len(), 1);
+    assert_eq!(
+        single_part.downloads[0].file_name,
+        "Bach_Goldberg_Variations_FLAC_24bit.tar.gz"
+    );
+
+    let single_nodes = import_single_file(&tmp.path().join("nodes.dat"), 1);
+    assert_eq!(single_nodes.kad_nodes.len(), 12);
+    assert!(single_nodes.kad_nodes[0].verified);
+}
+
+#[test]
+fn test_ipfilter_padded_octets() {
+    let text = "001.002.003.004 - 001.002.003.255 , 000 , Bogon Test\n";
+    let rules = config::parse_ipfilter_dat(text);
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].start_ip, Ipv4Addr::new(1, 2, 3, 4));
+    assert_eq!(rules[0].end_ip, Ipv4Addr::new(1, 2, 3, 255));
+    assert_eq!(rules[0].description, "Bogon Test");
+}
+
+#[test]
+fn test_compact_tags_and_part_met_bak_fallback() {
+    let compact_bytes = [0x80 | tag::TAGTYPE_STR1, 0x01, b'X'];
+    let mut cur = Cursor::new(compact_bytes.as_slice());
+    let parsed_tag = tag::read_tag(&mut cur).expect("compact tag");
+    assert_eq!(parsed_tag.key.as_id(), Some(0x01));
+    assert_eq!(parsed_tag.value.as_str(), Some("X"));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    generate_sample_amule_dir(tmp.path()).expect("generate sample");
+    let primary = tmp.path().join("Temp/001.part.met");
+    let backup = tmp.path().join("Temp/001.part.met.bak");
+    std::fs::copy(&primary, &backup).expect("copy backup");
+    std::fs::write(&primary, b"corrupted").expect("corrupt primary");
+
+    let imported = import_amule_directory(tmp.path(), 1);
+    assert_eq!(imported.downloads.len(), 3);
+    assert!(
+        imported
+            .downloads
+            .iter()
+            .any(|d| d.file_name == "Ubuntu-24.04-Desktop-Minimal-Archive.iso")
+    );
+}
+
+#[test]
+fn test_nodes_dat_v0_legacy_format() {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&[0xABu8; 16]);
+    buf.extend_from_slice(&u32::from(Ipv4Addr::new(10, 20, 30, 40)).to_le_bytes());
+    buf.extend_from_slice(&4672u16.to_le_bytes());
+    buf.extend_from_slice(&4662u16.to_le_bytes());
+    buf.push(1);
+
+    let (ver, nodes) = nodes_dat::parse_nodes_dat(&buf).expect("parse v0 nodes.dat");
+    assert_eq!(ver, 0);
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].ip, Ipv4Addr::new(10, 20, 30, 40));
+    assert_eq!(nodes[0].udp_port, 4672);
+    assert_eq!(nodes[0].tcp_port, 4662);
+}

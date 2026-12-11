@@ -1,0 +1,169 @@
+use super::client::IpcClient;
+use super::protocol::{DownloadAction, RpcRequest, RpcResponse};
+use super::server::DaemonServer;
+use crate::rmule::model::DownloadStatus;
+use std::time::{Duration, Instant};
+
+#[test]
+fn test_daemon_ipc_full_lifecycle_and_reconnect_persistence() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let endpoint = tmp.path().join("test_rmuled.sock");
+    let config_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&config_dir).expect("create cfg dir");
+    std::fs::write(
+        config_dir.join("rmule.conf"),
+        format!(
+            "[eMule]\nTempDir={}\nIncomingDir={}\nPort=0\n",
+            tmp.path().join("temp").display(),
+            tmp.path().join("incoming").display()
+        ),
+    )
+    .expect("write isolated rmule.conf");
+
+    let server = DaemonServer::new(endpoint.clone(), config_dir);
+    let handle = std::thread::spawn(move || {
+        if let Err(e) = server.run_forever() {
+            eprintln!("DAEMON_RUN_ERR: {e:?}");
+        }
+    });
+
+    let client = IpcClient::new(endpoint.clone());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match client.call(RpcRequest::Ping) {
+            Ok(RpcResponse::Pong { pid, .. }) => {
+                assert!(pid > 0);
+                break;
+            }
+            Err(e) if Instant::now() >= deadline => {
+                panic!("daemon did not start in time: {e:?}");
+            }
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+
+    // 1. Generate & import demo aMule profile via IPC
+    let resp = client
+        .call(RpcRequest::GenerateDemoAmule)
+        .expect("generate demo");
+    let first_dl_id = match resp {
+        RpcResponse::State { snapshot, is_error, .. } => {
+            assert!(!is_error);
+            assert!(snapshot.servers.len() >= 10); // built-in defaults + imported
+            assert_eq!(snapshot.downloads.len(), 3);
+            assert_eq!(snapshot.shared_files.len(), 3);
+            assert!(snapshot.kad_nodes.len() >= 200); // built-in nodes.dat + imported
+            assert_eq!(snapshot.credits.len(), 3);
+            assert_eq!(snapshot.aich_hashsets.len(), 2);
+            assert_eq!(snapshot.cancelled_hashes.len(), 2);
+            assert!(snapshot.identity.is_some());
+            snapshot.downloads[0].id
+        }
+        other => panic!("unexpected response: {other:?}"),
+    };
+
+    // 2. Pause a download & convert all tasks to native RMDF v1.2 (.rmdl)
+    let _ = client
+        .call(RpcRequest::DownloadAction {
+            id: first_dl_id,
+            action: DownloadAction::Pause,
+        })
+        .expect("pause");
+    let save_resp = client.call(RpcRequest::SaveAllRmdl).expect("save rmdl");
+    match save_resp {
+        RpcResponse::State { snapshot, is_error, .. } => {
+            assert!(!is_error);
+            assert!(snapshot.downloads.iter().all(|d| d.is_native_rmdl));
+        }
+        other => panic!("unexpected save response: {other:?}"),
+    }
+
+    // 3. Simulate GPUI frontend closing and a fresh client reconnecting -> state is preserved!
+    let client2 = IpcClient::new(endpoint.clone());
+    match client2.call(RpcRequest::GetState).expect("get state") {
+        RpcResponse::State { snapshot, .. } => {
+            let dl = snapshot
+                .downloads
+                .iter()
+                .find(|d| d.id == first_dl_id)
+                .expect("dl preserved");
+            assert_eq!(dl.status, DownloadStatus::Paused);
+            assert!(dl.is_native_rmdl);
+        }
+        other => panic!("unexpected state: {other:?}"),
+    }
+
+    // 4. Gracefully shut down daemon
+    match client2.call(RpcRequest::Shutdown).expect("shutdown") {
+        RpcResponse::Ack { .. } => {}
+        other => panic!("unexpected shutdown response: {other:?}"),
+    }
+
+    handle.join().expect("daemon thread exit");
+}
+
+#[test]
+fn test_remote_tcp_rpc_auth_and_control() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let endpoint = tmp.path().join("remote_test_rmuled.sock");
+    let config_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&config_dir).expect("create cfg dir");
+    std::fs::write(
+        config_dir.join("rmule.conf"),
+        format!(
+            "[eMule]\nTempDir={}\nIncomingDir={}\nPort=0\n",
+            tmp.path().join("temp").display(),
+            tmp.path().join("incoming").display()
+        ),
+    )
+    .expect("write isolated rmule.conf");
+
+    let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let tcp_port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+
+    let server = DaemonServer::new(endpoint.clone(), config_dir)
+        .with_remote_listen(format!("127.0.0.1:{tcp_port}"), "topsecret42".to_string());
+    let handle = std::thread::spawn(move || {
+        let _ = server.run_forever();
+    });
+
+    let good_client = IpcClient::remote("127.0.0.1", tcp_port, "topsecret42");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match good_client.call(RpcRequest::Ping) {
+            Ok(RpcResponse::Pong { pid, .. }) => {
+                assert!(pid > 0);
+                break;
+            }
+            Err(e) if Instant::now() >= deadline => {
+                panic!("remote TCP RPC did not start in time: {e:?}");
+            }
+            _ => std::thread::sleep(Duration::from_millis(25)),
+        }
+    }
+
+    // Wrong password must be rejected
+    let bad_client = IpcClient::remote("127.0.0.1", tcp_port, "wrongpass");
+    match bad_client.call(RpcRequest::GetState).expect("bad auth reply") {
+        RpcResponse::Error { message } => {
+            assert!(message.contains("Unauthorized"));
+        }
+        other => panic!("expected auth error, got {other:?}"),
+    }
+
+    // Valid password gets full state and can cleanly shut down remote daemon
+    match good_client.call(RpcRequest::GetState).expect("good state") {
+        RpcResponse::State { snapshot, .. } => {
+            assert!(snapshot.servers.len() >= 10);
+            assert!(snapshot.kad_nodes.len() >= 200);
+        }
+        other => panic!("expected State, got {other:?}"),
+    }
+
+    match good_client.call(RpcRequest::Shutdown).expect("shutdown") {
+        RpcResponse::Ack { .. } => {}
+        other => panic!("expected Ack, got {other:?}"),
+    }
+    let _ = handle.join();
+}

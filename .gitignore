@@ -1,0 +1,11 @@
+/target
+/dist
+.DS_Store
+Thumbs.db
+*.rmdl
+*.rmdl.tmp
+*.rmpart
+*.sock
+*.endpoint
+rmule.toml
+rmule.conf

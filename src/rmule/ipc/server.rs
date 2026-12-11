@@ -1,0 +1,2949 @@
+//! Headless `rmuled` core state & NDJSON IPC server.
+//! Runs with ZERO GPUI/Metal/AppKit dependency (~3-6 MB RSS in the background).
+
+use crate::rmule::amule::{self, ImportedAmuleData};
+use crate::rmule::config as rmule_config;
+use crate::rmule::defaults;
+use crate::rmule::ed2k;
+use crate::rmule::ipc::protocol::{
+    DaemonSnapshot, DownloadAction, RpcEnvelope, RpcRequest, RpcResponse,
+};
+use crate::rmule::ipc::transport::{LocalListener, LocalStream};
+use crate::rmule::kad;
+use crate::rmule::model::{
+    AichHashSetEntry, ChatMessage, ClientCredit, ClientIdentity, ConnectionState,
+    DownloadCategory, DownloadItem, DownloadStatus, FriendEntry, GapRange, ImportReport,
+    IpFilterRule, KadNode, LogEntry, LogLevel, PeerSourceInfo, Priority, RMuleConfig,
+    SearchResult, SearchScope, SearchSession, ServerEntry, SharedFile, StatSample, UploadSession,
+    encode_hex_upper, format_bytes, infer_file_type,
+};
+use crate::rmule::network;
+use crate::rmule::storage::bitmap::TransferBitmap;
+use crate::rmule::storage::part_store::PartStore;
+use crate::rmule::storage::rmdf::{RmdlSnapshot, load_rmdl_directory, save_rmdl_atomic};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub struct DaemonState {
+    pub started_at: Instant,
+    pub config_dir: PathBuf,
+    pub config: RMuleConfig,
+    pub identity: Option<ClientIdentity>,
+    pub categories: Vec<DownloadCategory>,
+    pub servers: Vec<ServerEntry>,
+    pub downloads: Vec<DownloadItem>,
+    pub uploads: Vec<UploadSession>,
+    pub shared_files: Vec<SharedFile>,
+    pub aich_hashsets: Vec<AichHashSetEntry>,
+    pub kad_nodes: Vec<KadNode>,
+    pub credits: Vec<ClientCredit>,
+    pub cancelled_hashes: Vec<[u8; 16]>,
+    pub friends: Vec<FriendEntry>,
+    pub shared_dirs: Vec<String>,
+    pub server_urls: Vec<String>,
+    pub ip_filter_rules: Vec<IpFilterRule>,
+    pub logs: Vec<LogEntry>,
+    pub ed2k_state: ConnectionState,
+    pub kad_state: ConnectionState,
+    pub connected_server_id: Option<u64>,
+    pub client_id_label: String,
+    pub searches: Vec<SearchSession>,
+    pub stat_history: Vec<StatSample>,
+    pub disk_space_warning: Option<String>,
+    pub temp_free_bytes: Option<u64>,
+    pub last_import_report: Option<ImportReport>,
+    pub next_id: u64,
+}
+
+impl DaemonState {
+    pub fn new(config_dir: PathBuf) -> Self {
+        let (config, loaded_conf_path) = rmule_config::load_rmule_config(&config_dir);
+
+        let initial_categories = rmule_config::extract_categories(&config);
+        let default_srvs = defaults::default_servers(1);
+        let next_id = default_srvs.len() as u64 + 1;
+
+        let mut state = Self {
+            started_at: Instant::now(),
+            config_dir,
+            config,
+            identity: None,
+            categories: initial_categories,
+            servers: default_srvs,
+            downloads: Vec::new(),
+            uploads: Vec::new(),
+            shared_files: Vec::new(),
+            aich_hashsets: Vec::new(),
+            kad_nodes: defaults::default_kad_nodes(),
+            credits: Vec::new(),
+            cancelled_hashes: Vec::new(),
+            friends: Vec::new(),
+            shared_dirs: Vec::new(),
+            server_urls: defaults::default_server_urls(),
+            ip_filter_rules: Vec::new(),
+            logs: Vec::new(),
+            ed2k_state: ConnectionState::Disconnected,
+            kad_state: ConnectionState::Disconnected,
+            connected_server_id: None,
+            client_id_label: "Not connected".to_string(),
+            searches: Vec::new(),
+            stat_history: Vec::new(),
+            disk_space_warning: None,
+            temp_free_bytes: None,
+            last_import_report: None,
+            next_id,
+        };
+
+        state.push_log(
+            LogLevel::Info,
+            "rmuled",
+            format!(
+                "rmuled headless daemon started (PID {}) with {} built-in default eD2K servers.",
+                std::process::id(),
+                state.servers.len()
+            ),
+        );
+        if let Some(conf_path) = loaded_conf_path {
+            state.push_log(
+                LogLevel::Success,
+                "Config",
+                format!("Loaded config from {}", conf_path.display()),
+            );
+        }
+
+        // Auto-load any existing native RMDF v1.2 .rmdl tasks from configured TempDir
+        let temp_dir = PathBuf::from(&state.config.temp_dir);
+        if temp_dir.is_dir() {
+            let (loaded, warnings) = load_rmdl_directory(&temp_dir);
+            let count = loaded.len();
+            for (path, snap) in loaded {
+                let id = state.alloc_id();
+                state.downloads.push(snap.to_download_item(id, Some(path)));
+            }
+            if count > 0 {
+                state.push_log(
+                    LogLevel::Success,
+                    "RMDF",
+                    format!("Auto-loaded {count} native .rmdl task(s) from {}", temp_dir.display()),
+                );
+            }
+            for w in warnings {
+                state.push_log(LogLevel::Warning, "RMDF", w);
+            }
+        }
+
+        state
+    }
+
+    pub fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn push_log(&mut self, level: LogLevel, category: &str, message: impl Into<String>) {
+        let timestamp = chrono::Local::now().format("%H:%M:%S").to_string();
+        self.logs.push(LogEntry {
+            timestamp,
+            level,
+            category: category.to_string(),
+            message: message.into(),
+        });
+        if self.logs.len() > 500 {
+            self.logs.drain(0..100);
+        }
+    }
+
+    pub fn snapshot(&self) -> DaemonSnapshot {
+        DaemonSnapshot {
+            pid: std::process::id(),
+            uptime_secs: self.started_at.elapsed().as_secs(),
+            config: self.config.clone(),
+            identity: self.identity.clone(),
+            categories: self.categories.clone(),
+            servers: self.servers.clone(),
+            downloads: self.downloads.clone(),
+            uploads: self.uploads.clone(),
+            shared_files: self.shared_files.clone(),
+            aich_hashsets: self.aich_hashsets.clone(),
+            kad_nodes: self.kad_nodes.clone(),
+            credits: self.credits.clone(),
+            cancelled_hashes: self.cancelled_hashes.clone(),
+            friends: self.friends.clone(),
+            shared_dirs: self.shared_dirs.clone(),
+            server_urls: self.server_urls.clone(),
+            ip_filter_rules: self.ip_filter_rules.clone(),
+            logs: self.logs.clone(),
+            ed2k_state: self.ed2k_state,
+            kad_state: self.kad_state,
+            connected_server_id: self.connected_server_id,
+            client_id_label: self.client_id_label.clone(),
+            searches: self.searches.clone(),
+            stat_history: self.stat_history.clone(),
+            disk_space_warning: self.disk_space_warning.clone(),
+            temp_free_bytes: self.temp_free_bytes,
+            last_import_report: self.last_import_report.clone(),
+        }
+    }
+
+    pub fn apply_imported(&mut self, data: ImportedAmuleData) -> (String, bool) {
+        if let Some(cfg) = data.config {
+            self.config = cfg;
+        }
+        if let Some(ident) = data.identity {
+            self.identity = Some(ident);
+        }
+        for cat in data.categories {
+            if !self.categories.iter().any(|c| c.id == cat.id) {
+                self.categories.push(cat);
+            }
+        }
+        self.categories.sort_by_key(|c| c.id);
+
+        let mut existing_srv: HashSet<(Ipv4Addr, u16)> =
+            self.servers.iter().map(|s| (s.ip, s.port)).collect();
+        for mut srv in data.servers {
+            if existing_srv.insert((srv.ip, srv.port)) {
+                srv.id = self.alloc_id();
+                self.servers.push(srv);
+            } else if srv.is_static
+                && let Some(existing) = self
+                    .servers
+                    .iter_mut()
+                    .find(|s| s.ip == srv.ip && s.port == srv.port)
+            {
+                existing.is_static = true;
+            }
+        }
+
+        let mut existing_dl: HashSet<[u8; 16]> =
+            self.downloads.iter().map(|d| d.file_hash).collect();
+        for mut dl in data.downloads {
+            if existing_dl.insert(dl.file_hash) {
+                dl.id = self.alloc_id();
+                self.downloads.push(dl);
+            }
+        }
+
+        let mut existing_shared: HashSet<[u8; 16]> =
+            self.shared_files.iter().map(|f| f.file_hash).collect();
+        for mut sf in data.known_files {
+            if existing_shared.insert(sf.file_hash) {
+                sf.id = self.alloc_id();
+                self.shared_files.push(sf);
+            }
+        }
+
+        let mut existing_kad: HashSet<[u8; 16]> =
+            self.kad_nodes.iter().map(|n| n.kad_id).collect();
+        for node in data.kad_nodes {
+            if existing_kad.insert(node.kad_id) {
+                self.kad_nodes.push(node);
+            }
+        }
+
+        let mut existing_credits: HashSet<[u8; 16]> =
+            self.credits.iter().map(|c| c.user_hash).collect();
+        for cred in data.credits {
+            if existing_credits.insert(cred.user_hash) {
+                self.credits.push(cred);
+            }
+        }
+
+        let mut existing_aich: HashSet<[u8; 20]> = self
+            .aich_hashsets
+            .iter()
+            .map(|a| a.master_hash_sha1)
+            .collect();
+        for aich in data.aich_hashsets {
+            if existing_aich.insert(aich.master_hash_sha1) {
+                self.aich_hashsets.push(aich);
+            }
+        }
+
+        let mut existing_cancelled: HashSet<[u8; 16]> =
+            self.cancelled_hashes.iter().copied().collect();
+        for h in data.cancelled_hashes {
+            if existing_cancelled.insert(h) {
+                self.cancelled_hashes.push(h);
+            }
+        }
+
+        let mut existing_friends: HashSet<[u8; 16]> =
+            self.friends.iter().map(|f| f.user_hash).collect();
+        for mut fr in data.friends {
+            if existing_friends.insert(fr.user_hash) {
+                fr.id = self.alloc_id();
+                self.friends.push(fr);
+            }
+        }
+
+        for d in data.shared_dirs {
+            if !self.shared_dirs.contains(&d) {
+                self.shared_dirs.push(d);
+            }
+        }
+        for u in data.server_urls {
+            if !self.server_urls.contains(&u) {
+                self.server_urls.push(u);
+            }
+        }
+        if !data.ip_filter_rules.is_empty() {
+            self.ip_filter_rules.extend(data.ip_filter_rules);
+        }
+
+        let summary = data.report.summary_line();
+        let is_err = !data.report.warnings.is_empty() && data.report.total_items() == 0;
+        if data.report.warnings.is_empty() {
+            self.push_log(LogLevel::Success, "aMule Import", summary.clone());
+        } else {
+            for w in &data.report.warnings {
+                self.push_log(LogLevel::Warning, "aMule Import", w.clone());
+            }
+        }
+        let msg = if data.report.warnings.is_empty() {
+            summary
+        } else {
+            format!("{} ({} warning(s))", summary, data.report.warnings.len())
+        };
+        self.last_import_report = Some(data.report);
+        (msg, is_err)
+    }
+
+    pub fn save_all_rmdl(&mut self) -> (String, bool) {
+        if self.downloads.is_empty() {
+            return ("No transfers to save as .rmdl.".to_string(), false);
+        }
+        let temp_dir = PathBuf::from(&self.config.temp_dir);
+        let mut saved = 0usize;
+        let mut errors = Vec::new();
+        for dl in &mut self.downloads {
+            let snap = RmdlSnapshot::from_download_item(dl, !dl.is_native_rmdl);
+            let dest = temp_dir.join(snap.rmdl_file_name());
+            match save_rmdl_atomic(&dest, &snap) {
+                Ok(()) => {
+                    dl.is_native_rmdl = true;
+                    dl.part_file_name = Some(snap.rmpart_file_name());
+                    dl.source_met_path = Some(dest);
+                    dl.bitmap = Some(snap.bitmap);
+                    saved += 1;
+                }
+                Err(e) => errors.push(format!("{}: {e}", dl.file_name)),
+            }
+        }
+        if errors.is_empty() {
+            let msg = format!(
+                "Saved {saved} transfer(s) in RMDF v1.2 (.rmdl) to {}",
+                temp_dir.display()
+            );
+            self.push_log(LogLevel::Success, "RMDF", msg.clone());
+            (msg, false)
+        } else {
+            let msg = format!(
+                "Saved {saved} .rmdl file(s), {} error(s): {}",
+                errors.len(),
+                errors.join("; ")
+            );
+            self.push_log(LogLevel::Warning, "RMDF", msg.clone());
+            (msg, true)
+        }
+    }
+
+    pub fn persist_config_best_effort(&self) {
+        let _ = fs::create_dir_all(&self.config_dir);
+        let toml_path = self.config_dir.join("rmule.toml");
+        let _ = fs::write(toml_path, rmule_config::format_rmule_toml(&self.config));
+    }
+}
+
+pub struct DaemonRuntime {
+    pub state: Arc<Mutex<DaemonState>>,
+    pub shutdown: Arc<AtomicBool>,
+    pub session_gen: Arc<AtomicU64>,
+    pub server_tx: Arc<Mutex<Option<TcpStream>>>,
+    pub active_local_search_id: Arc<AtomicU64>,
+    pub search_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    pub download_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    pub found_sources: Arc<Mutex<HashMap<[u8; 16], Vec<(Ipv4Addr, u16)>>>>,
+}
+
+pub struct DaemonServer {
+    endpoint_path: PathBuf,
+    remote_listen: Option<(String, String)>,
+    runtime: Arc<DaemonRuntime>,
+}
+
+impl DaemonServer {
+    pub fn new(endpoint_path: PathBuf, config_dir: PathBuf) -> Self {
+        Self {
+            endpoint_path,
+            remote_listen: None,
+            runtime: Arc::new(DaemonRuntime {
+                state: Arc::new(Mutex::new(DaemonState::new(config_dir))),
+                shutdown: Arc::new(AtomicBool::new(false)),
+                session_gen: Arc::new(AtomicU64::new(0)),
+                server_tx: Arc::new(Mutex::new(None)),
+                active_local_search_id: Arc::new(AtomicU64::new(0)),
+                search_cancels: Arc::new(Mutex::new(HashMap::new())),
+                download_cancels: Arc::new(Mutex::new(HashMap::new())),
+                found_sources: Arc::new(Mutex::new(HashMap::new())),
+            }),
+        }
+    }
+
+    /// Configures an explicit remote TCP RPC listener (`bind_addr`, e.g. `"0.0.0.0:4712"`)
+    /// authenticated with `password` (like aMule's External Connect / `amuled`).
+    pub fn with_remote_listen(mut self, bind_addr: String, password: String) -> Self {
+        self.remote_listen = Some((bind_addr, password));
+        self
+    }
+
+    pub fn shutdown_handle(&self) -> Arc<AtomicBool> {
+        self.runtime.shutdown.clone()
+    }
+
+    /// Runs the blocking IPC accept loop until `Shutdown` RPC or `shutdown_flag` is set.
+    pub fn run_forever(&self) -> io::Result<()> {
+        let listener = LocalListener::bind(&self.endpoint_path)?;
+        let expected_token = listener.auth_token().map(ToString::to_string);
+        spawn_inbound_p2p_listener(self.runtime.clone());
+        spawn_stats_sampler(self.runtime.clone());
+
+        // Start authenticated remote TCP RPC listener if requested via CLI or rmule.conf
+        let remote_cfg = self.remote_listen.clone().or_else(|| {
+            let st = self.runtime.state.lock().ok()?;
+            if st.config.external_connections && !st.config.ec_password.trim().is_empty() {
+                Some((
+                    format!("0.0.0.0:{}", st.config.ec_port),
+                    st.config.ec_password.clone(),
+                ))
+            } else {
+                None
+            }
+        });
+        if let Some((bind_addr, password)) = remote_cfg {
+            spawn_remote_rpc_listener(self.runtime.clone(), bind_addr, password);
+        }
+
+        while !self.runtime.shutdown.load(Ordering::Acquire) {
+            match listener.accept_nonblocking()? {
+                Some(stream) => {
+                    let rt = self.runtime.clone();
+                    let token = expected_token.clone();
+                    std::thread::spawn(move || {
+                        let _ = handle_client(stream, rt, token);
+                    });
+                }
+                None => {
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+
+        // Signal any active eD2K server session, searches, and downloads to stop cleanly
+        self.runtime.session_gen.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut tx) = self.runtime.server_tx.lock() {
+            *tx = None;
+        }
+        if let Ok(cancels) = self.runtime.search_cancels.lock() {
+            for flag in cancels.values() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        if let Ok(cancels) = self.runtime.download_cancels.lock() {
+            for flag in cancels.values() {
+                flag.store(true, Ordering::Release);
+            }
+        }
+
+        // Cleanly persist RMDF snapshots & config on graceful shutdown
+        if let Ok(mut guard) = self.runtime.state.lock() {
+            if !guard.downloads.is_empty() {
+                let _ = guard.save_all_rmdl();
+            }
+            guard.persist_config_best_effort();
+        }
+        Ok(())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn spawn_remote_rpc_listener(rt: Arc<DaemonRuntime>, bind_addr: String, password: String) {
+    if password.trim().is_empty() {
+        if let Ok(mut st) = rt.state.lock() {
+            st.push_log(
+                LogLevel::Warning,
+                "RemoteRPC",
+                "Refused to bind remote RPC listener without a non-empty password (ECPassword).",
+            );
+        }
+        return;
+    }
+    let listener = match TcpListener::bind(&bind_addr) {
+        Ok(l) => l,
+        Err(e) => {
+            if let Ok(mut st) = rt.state.lock() {
+                st.push_log(
+                    LogLevel::Error,
+                    "RemoteRPC",
+                    format!("Failed to bind remote RPC listener on {bind_addr}: {e}"),
+                );
+            }
+            return;
+        }
+    };
+    let _ = listener.set_nonblocking(true);
+    let actual_addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind_addr.clone());
+    if let Ok(mut st) = rt.state.lock() {
+        st.push_log(
+            LogLevel::Success,
+            "RemoteRPC",
+            format!("Listening for authenticated remote rMule GUI connections on {actual_addr}."),
+        );
+    }
+
+    std::thread::spawn(move || {
+        while !rt.shutdown.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, _peer)) => {
+                    let _ = stream.set_nodelay(true);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                    let rt_c = rt.clone();
+                    let pw = password.clone();
+                    std::thread::spawn(move || {
+                        let _ = handle_stream(stream, rt_c, Some(pw));
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn handle_client(
+    stream: LocalStream,
+    rt: Arc<DaemonRuntime>,
+    expected_token: Option<String>,
+) -> io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    handle_stream(stream, rt, expected_token)
+}
+
+fn handle_stream<S: Read + Write>(
+    mut stream: S,
+    rt: Arc<DaemonRuntime>,
+    expected_token: Option<String>,
+) -> io::Result<()> {
+    let mut line = String::new();
+    {
+        let mut reader = BufReader::new(&mut stream);
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+    }
+
+    let response = match serde_json::from_str::<RpcEnvelope>(line.trim()) {
+        Ok(env) => {
+            if let Some(ref expected) = expected_token {
+                let supplied = env.token.as_deref().unwrap_or("");
+                if !constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
+                    RpcResponse::Error {
+                        message: "Unauthorized remote RPC password/token".to_string(),
+                    }
+                } else {
+                    dispatch_request(env.request, &rt)
+                }
+            } else {
+                dispatch_request(env.request, &rt)
+            }
+        }
+        Err(e) => RpcResponse::Error {
+            message: format!("Malformed RPC request: {e}"),
+        },
+    };
+
+    let mut payload = serde_json::to_string(&response).unwrap_or_else(|_| {
+        "{\"status\":\"error\",\"message\":\"Serialization failure\"}".to_string()
+    });
+    payload.push('\n');
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+    Ok(())
+}
+
+fn merge_search_results(session: &mut SearchSession, incoming: Vec<SearchResult>) {
+    let mut existing: HashMap<[u8; 16], usize> = session
+        .results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.file_hash, i))
+        .collect();
+    for item in incoming {
+        if let Some(&idx) = existing.get(&item.file_hash) {
+            let cur = &mut session.results[idx];
+            cur.sources = cur.sources.max(item.sources);
+            cur.complete_sources = cur.complete_sources.max(item.complete_sources);
+        } else {
+            let idx = session.results.len();
+            existing.insert(item.file_hash, idx);
+            session.results.push(item);
+        }
+    }
+    session.results.sort_by(|a, b| {
+        b.sources
+            .cmp(&a.sources)
+            .then_with(|| b.complete_sources.cmp(&a.complete_sources))
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    if session.results.len() > 300 {
+        session.results.truncate(300);
+    }
+}
+
+fn spawn_live_ed2k_session(
+    server_id: u64,
+    server_name: String,
+    mut stream: TcpStream,
+    my_gen: u64,
+    rt: Arc<DaemonRuntime>,
+) {
+    if let Ok(cloned) = stream.try_clone()
+        && let Ok(mut tx) = rt.server_tx.lock()
+    {
+        *tx = Some(cloned);
+    }
+
+    std::thread::spawn(move || {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+        let mut pending = Vec::with_capacity(16 * 1024);
+        let mut buf = [0u8; 16 * 1024];
+        while !rt.shutdown.load(Ordering::Acquire)
+            && rt.session_gen.load(Ordering::Acquire) == my_gen
+        {
+            match stream.read(&mut buf) {
+                Ok(0) => {
+                    if rt.session_gen.load(Ordering::Acquire) == my_gen {
+                        if let Ok(mut tx) = rt.server_tx.lock() {
+                            *tx = None;
+                        }
+                        if let Ok(mut st) = rt.state.lock()
+                            && st.connected_server_id == Some(server_id)
+                        {
+                            for s in &mut st.servers {
+                                s.connected = false;
+                            }
+                            st.connected_server_id = None;
+                            st.ed2k_state = ConnectionState::Disconnected;
+                            st.client_id_label = "Disconnected".to_string();
+                            st.push_log(
+                                LogLevel::Warning,
+                                "eD2K",
+                                format!("Server {server_name} closed TCP connection."),
+                            );
+                        }
+                    }
+                    break;
+                }
+                Ok(n) => {
+                    pending.extend_from_slice(&buf[..n]);
+                    let events = network::drain_ed2k_frames(&mut pending);
+                    if !events.is_empty() && rt.session_gen.load(Ordering::Acquire) == my_gen {
+                        for ev in events {
+                            match ev {
+                                network::ServerTcpEvent::ServerStatus { users, files } => {
+                                    if let Ok(mut st) = rt.state.lock()
+                                        && let Some(srv) =
+                                            st.servers.iter_mut().find(|s| s.id == server_id)
+                                    {
+                                        srv.users = users;
+                                        srv.files = files;
+                                    }
+                                }
+                                network::ServerTcpEvent::IdChange {
+                                    client_id,
+                                    is_high_id,
+                                } => {
+                                    if let Ok(mut st) = rt.state.lock() {
+                                        let kind = if is_high_id { "HighID" } else { "LowID" };
+                                        st.client_id_label =
+                                            format!("{kind} {client_id} ({server_name})");
+                                    }
+                                }
+                                network::ServerTcpEvent::ServerMessage(msg) => {
+                                    if let Ok(mut st) = rt.state.lock() {
+                                        st.push_log(LogLevel::Info, "Server", msg);
+                                    }
+                                }
+                                network::ServerTcpEvent::SearchResults(mut results) => {
+                                    for r in &mut results {
+                                        r.origin = server_name.clone();
+                                    }
+                                    let active_sid =
+                                        rt.active_local_search_id.load(Ordering::Acquire);
+                                    if active_sid != 0
+                                        && let Ok(mut st) = rt.state.lock()
+                                        && let Some(sess) =
+                                            st.searches.iter_mut().find(|s| s.id == active_sid)
+                                    {
+                                        merge_search_results(sess, results);
+                                        sess.progress = 100;
+                                        sess.in_progress = false;
+                                        sess.status_text = format!(
+                                            "{server_name} returned {} result(s).",
+                                            sess.results.len()
+                                        );
+                                    }
+                                }
+                                network::ServerTcpEvent::FoundSources { file_hash, peers } => {
+                                    let total_peers = if let Ok(mut map) = rt.found_sources.lock() {
+                                        let entry = map.entry(file_hash).or_default();
+                                        for p in peers {
+                                            if !entry.contains(&p) {
+                                                entry.push(p);
+                                            }
+                                        }
+                                        entry.len() as u32
+                                    } else {
+                                        0
+                                    };
+                                    if let Ok(mut st) = rt.state.lock()
+                                        && let Some(dl) = st
+                                            .downloads
+                                            .iter_mut()
+                                            .find(|d| d.file_hash == file_hash)
+                                    {
+                                        dl.sources_total = dl.sources_total.max(total_peers);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn connect_single_server(id: u64, rt: &Arc<DaemonRuntime>) -> Option<(bool, String)> {
+    let target = {
+        let st = rt.state.lock().unwrap();
+        let user_hash = st.identity.as_ref().map(|i| i.user_hash);
+        let proxy = network::Socks5Config::from_rmule_config(&st.config);
+        st.servers.iter().find(|s| s.id == id).map(|s| {
+            (
+                s.ip,
+                s.port,
+                st.config.nick.clone(),
+                st.config.tcp_port,
+                user_hash,
+                proxy,
+            )
+        })
+    }?;
+    let (ip, port, nick, client_port, user_hash, proxy) = target;
+
+    // Close any prior live eD2K server session before connecting to a new one
+    let my_gen = rt.session_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut tx) = rt.server_tx.lock() {
+        *tx = None;
+    }
+
+    // Run TCP connect (direct or via SOCKS5) + OP_LOGINREQUEST -> OP_IDCHANGE outside the state lock
+    let (res, live_stream) = network::connect_ed2k_server(
+        id,
+        ip,
+        port,
+        &nick,
+        client_port,
+        user_hash,
+        proxy.as_ref(),
+    );
+
+    let mut st = rt.state.lock().unwrap();
+    for s in &mut st.servers {
+        s.connected = false;
+    }
+
+    for srv_msg in &res.server_messages {
+        let lower = srv_msg.to_ascii_lowercase();
+        let lvl = if lower.starts_with("error") {
+            LogLevel::Error
+        } else if lower.starts_with("warning") {
+            LogLevel::Warning
+        } else {
+            LogLevel::Info
+        };
+        st.push_log(lvl, "Server", srv_msg.clone());
+    }
+
+    if let Some(srv) = st.servers.iter_mut().find(|s| s.id == id) {
+        if res.reachable {
+            srv.ping_ms = res.latency_ms;
+            if let Some(u) = res.users {
+                srv.users = u;
+            }
+            if let Some(f) = res.files {
+                srv.files = f;
+            }
+            if let Some(m) = res.max_users {
+                srv.max_users = m;
+            }
+            if let Some(sf) = res.soft_files {
+                srv.soft_files = sf;
+            }
+            if let Some(hf) = res.hard_files {
+                srv.hard_files = hf;
+            }
+            if let Some(li) = res.low_id_users {
+                srv.low_id_users = li;
+            }
+            srv.connected = true;
+            srv.fail_count = 0;
+            let name = srv.name.clone();
+            let cid = res.client_id.unwrap_or(0);
+            let kind = if res.is_high_id { "HighID" } else { "LowID" };
+            st.connected_server_id = Some(id);
+            st.ed2k_state = ConnectionState::Connected;
+            st.client_id_label = format!("{kind} {cid} ({name})");
+            st.push_log(LogLevel::Success, "eD2K", res.message.clone());
+
+            if let Some(stream) = live_stream {
+                if !st.shared_files.is_empty()
+                    && let Ok(mut tx) = stream.try_clone()
+                {
+                    let offer =
+                        network::build_offer_files_packet(&st.shared_files, st.config.tcp_port);
+                    let _ = tx.write_all(&offer);
+                }
+                spawn_live_ed2k_session(id, name, stream, my_gen, rt.clone());
+            }
+        } else {
+            srv.fail_count += 1;
+            st.connected_server_id = None;
+            st.ed2k_state = ConnectionState::Disconnected;
+            st.client_id_label = "Disconnected".to_string();
+            st.push_log(LogLevel::Warning, "eD2K", res.message.clone());
+        }
+    }
+
+    Some((res.reachable, res.message))
+}
+
+fn ensure_server_connected_for_work(rt: &Arc<DaemonRuntime>) -> bool {
+    if rt.server_tx.lock().ok().and_then(|g| g.as_ref().map(|_| ())).is_some() {
+        return true;
+    }
+    let candidates: Vec<u64> = {
+        let st = rt.state.lock().unwrap();
+        let mut rest: Vec<(u64, u32, bool, u32)> = st
+            .servers
+            .iter()
+            .map(|s| (s.id, s.fail_count, s.is_static, s.users))
+            .collect();
+        rest.sort_by(|a, b| {
+            a.1.cmp(&b.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| b.3.cmp(&a.3))
+        });
+        rest.into_iter().take(4).map(|x| x.0).collect()
+    };
+    for sid in candidates {
+        if let Some((true, _)) = connect_single_server(sid, rt) {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_volume(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fn existing(mut p: &Path) -> &Path {
+            while !p.exists() {
+                match p.parent() {
+                    Some(parent) if parent != p => p = parent,
+                    _ => break,
+                }
+            }
+            p
+        }
+        if let (Ok(ma), Ok(mb)) = (fs::metadata(existing(a)), fs::metadata(existing(b))) {
+            return ma.dev() == mb.dev();
+        }
+    }
+    false
+}
+
+fn check_all_download_volumes(config: &RMuleConfig) -> Result<u64, String> {
+    let temp_path = Path::new(&config.temp_dir);
+    if !config.check_disk_space {
+        return Ok(
+            crate::rmule::storage::platform::available_disk_space_bytes(temp_path)
+                .unwrap_or(u64::MAX),
+        );
+    }
+    let incoming_path = Path::new(&config.incoming_dir);
+    let temp_free = crate::rmule::storage::platform::check_disk_space_guard(
+        temp_path,
+        config.min_free_disk_mb,
+    )?;
+    if !same_volume(temp_path, incoming_path) {
+        let _ = crate::rmule::storage::platform::check_disk_space_guard(
+            incoming_path,
+            config.min_free_disk_mb,
+        )?;
+    }
+    Ok(temp_free)
+}
+
+fn spawn_stats_sampler(rt: Arc<DaemonRuntime>) {
+    std::thread::spawn(move || {
+        let mut last_disk_check: Option<Instant> = None;
+        while !rt.shutdown.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_secs(1));
+            if rt.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let check_ctx = rt.state.lock().ok().map(|s| {
+                let active_dl = s
+                    .downloads
+                    .iter()
+                    .any(|d| d.status == DownloadStatus::Downloading);
+                (
+                    s.config.clone(),
+                    active_dl || s.disk_space_warning.is_some(),
+                )
+            });
+
+            let disk_check = if let Some((cfg, is_active)) = check_ctx {
+                let interval = if is_active {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_secs(30)
+                };
+                if last_disk_check.is_none_or(|t| t.elapsed() >= interval) {
+                    last_disk_check = Some(Instant::now());
+                    Some(check_all_download_volumes(&cfg))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Ok(mut st) = rt.state.lock() {
+                match disk_check {
+                    Some(Ok(free_bytes)) => {
+                        st.temp_free_bytes = Some(free_bytes);
+                        st.disk_space_warning = None;
+                    }
+                    Some(Err(warn_msg)) => {
+                        st.temp_free_bytes =
+                            crate::rmule::storage::platform::available_disk_space_bytes(Path::new(
+                                &st.config.temp_dir,
+                            ))
+                            .ok();
+                        let was_already_warned = st.disk_space_warning.is_some();
+                        st.disk_space_warning = Some(warn_msg.clone());
+                        // Immediately pause & cancel all active downloads so .rmdl metadata is never corrupted
+                        if let Ok(cancels) = rt.download_cancels.lock() {
+                            for flag in cancels.values() {
+                                flag.store(true, Ordering::Release);
+                            }
+                        }
+                        let mut paused_any = false;
+                        for dl in &mut st.downloads {
+                            if matches!(
+                                dl.status,
+                                DownloadStatus::Downloading | DownloadStatus::Waiting
+                            ) {
+                                dl.status = DownloadStatus::Paused;
+                                dl.speed_bps = 0;
+                                dl.sources_active = 0;
+                                paused_any = true;
+                            }
+                        }
+                        if paused_any || !was_already_warned {
+                            st.push_log(LogLevel::Error, "DiskGuard", warn_msg);
+                        }
+                    }
+                    None => {}
+                }
+
+                let dl_bps: u64 = st.downloads.iter().map(|d| d.speed_bps).sum();
+                let ul_bps: u64 = st.uploads.iter().map(|u| u.speed_bps).sum();
+                let active_peers: u32 = st
+                    .downloads
+                    .iter()
+                    .map(|d| d.sources_active)
+                    .sum::<u32>()
+                    .saturating_add(st.uploads.len() as u32);
+                st.stat_history.push(StatSample {
+                    dl_bps,
+                    ul_bps,
+                    active_peers,
+                });
+                if st.stat_history.len() > 60 {
+                    let excess = st.stat_history.len() - 60;
+                    st.stat_history.drain(0..excess);
+                }
+            }
+        }
+    });
+}
+
+fn spawn_inbound_p2p_listener(rt: Arc<DaemonRuntime>) {
+    let tcp_port = rt.state.lock().map(|s| s.config.tcp_port).unwrap_or(4662);
+    if tcp_port == 0 {
+        return;
+    }
+    let Ok(listener) = TcpListener::bind(("0.0.0.0", tcp_port)) else {
+        return;
+    };
+    let _ = listener.set_nonblocking(true);
+    if let Ok(mut st) = rt.state.lock() {
+        st.push_log(
+            LogLevel::Info,
+            "P2P",
+            format!("Listening for inbound eD2K peer connections on TCP port {tcp_port} (HighID / Uploads ready)."),
+        );
+    }
+
+    std::thread::spawn(move || {
+        while !rt.shutdown.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((stream, peer_addr)) => {
+                    let rt_peer = rt.clone();
+                    let peer_label = peer_addr.to_string();
+                    std::thread::spawn(move || {
+                        let (nick, port, user_hash, max_upload_kbps, shared_files) = {
+                            let st = rt_peer.state.lock().unwrap();
+                            (
+                                st.config.nick.clone(),
+                                st.config.tcp_port,
+                                st.identity.as_ref().map(|i| i.user_hash),
+                                st.config.max_upload_kbps,
+                                st.shared_files.clone(),
+                            )
+                        };
+                        network::handle_inbound_peer(
+                            stream,
+                            &nick,
+                            port,
+                            user_hash,
+                            max_upload_kbps,
+                            shared_files,
+                            &rt_peer.shutdown,
+                            |fname, bytes, speed| {
+                                if let Ok(mut st) = rt_peer.state.lock() {
+                                    if let Some(u) = st
+                                        .uploads
+                                        .iter_mut()
+                                        .find(|u| u.peer_address == peer_label)
+                                    {
+                                        u.file_name = fname.to_string();
+                                        u.transferred_bytes = bytes;
+                                        u.speed_bps = speed;
+                                        u.status = "Uploading".to_string();
+                                    } else {
+                                        st.uploads.push(UploadSession {
+                                            peer_address: peer_label.clone(),
+                                            file_name: fname.to_string(),
+                                            transferred_bytes: bytes,
+                                            speed_bps: speed,
+                                            status: "Uploading".to_string(),
+                                        });
+                                    }
+                                }
+                            },
+                        );
+                        if let Ok(mut st) = rt_peer.state.lock() {
+                            st.uploads.retain(|u| u.peer_address != peer_label);
+                        }
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
+    let cancel = Arc::new(AtomicBool::new(false));
+    if let Ok(mut map) = rt.download_cancels.lock() {
+        if let Some(prev) = map.insert(download_id, cancel.clone()) {
+            prev.store(true, Ordering::Release);
+        }
+    }
+
+    std::thread::spawn(move || {
+        let (
+            mut snap,
+            temp_dir,
+            incoming_dir,
+            nick,
+            client_port,
+            user_hash,
+            max_dl_kbps,
+            max_peers_per_file,
+            rmdf_flush_secs,
+            rmdf_coalesce_bytes,
+            proxy,
+            servers,
+        ) = {
+            let st = rt.state.lock().unwrap();
+            let Some(dl) = st.downloads.iter().find(|d| d.id == download_id) else {
+                return;
+            };
+            if dl.status == DownloadStatus::Complete {
+                return;
+            }
+            let snap = RmdlSnapshot::from_download_item(dl, false);
+            let srvs: Vec<(Ipv4Addr, u16)> = st.servers.iter().map(|s| (s.ip, s.port)).collect();
+            (
+                snap,
+                PathBuf::from(&st.config.temp_dir),
+                PathBuf::from(&st.config.incoming_dir),
+                st.config.nick.clone(),
+                st.config.tcp_port,
+                st.identity.as_ref().map(|i| i.user_hash),
+                st.config.max_download_kbps,
+                st.config.max_concurrent_peers_per_file.clamp(1, 16) as usize,
+                st.config.rmdf_flush_interval_secs.clamp(2, 300),
+                (st.config.rmdf_coalesce_kb.clamp(64, 8192) as usize) * 1024,
+                network::Socks5Config::from_rmule_config(&st.config),
+                srvs,
+            )
+        };
+
+        let file_hash = snap.ed2k_md4;
+        let file_name = snap.file_name.clone();
+        let file_size = snap.file_size;
+
+        let mut store = match PartStore::open(&temp_dir, &snap) {
+            Ok(mut s) => {
+                s.set_durable_flush_interval(Duration::from_secs(rmdf_flush_secs));
+                s.set_coalesce_limit(rmdf_coalesce_bytes);
+                s
+            }
+            Err(e) => {
+                if let Ok(mut st) = rt.state.lock() {
+                    if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id) {
+                        dl.status = DownloadStatus::Error(e.to_string());
+                    }
+                    st.push_log(
+                        LogLevel::Error,
+                        "Download",
+                        format!("Failed opening RMDF .rmpart for {file_name}: {e}"),
+                    );
+                }
+                return;
+            }
+        };
+        let _ = store.flush_durable(&mut snap);
+
+        // 1. Discover HighID peer sources (connected TCP server OP_GETSOURCES + UDP OP_GLOBGETSOURCES)
+        let _ = ensure_server_connected_for_work(&rt);
+        if let Ok(mut tx_guard) = rt.server_tx.lock()
+            && let Some(ref mut tx) = *tx_guard
+        {
+            let pkt = network::build_get_sources_packet(&file_hash, file_size);
+            let _ = tx.write_all(&pkt);
+        }
+
+        let udp_peers = network::query_udp_sources(&servers, &file_hash, file_size);
+        let mut peers: Vec<(Ipv4Addr, u16, &'static str)> = Vec::new();
+        let mut seen: HashSet<(Ipv4Addr, u16)> = HashSet::new();
+        for p in udp_peers {
+            if seen.insert(p) {
+                peers.push((p.0, p.1, "UDP Global"));
+            }
+        }
+
+        // Wait briefly for TCP OP_FOUNDSOURCES reply to merge in
+        let wait_until = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < wait_until && !cancel.load(Ordering::Acquire) {
+            let tcp_count = rt
+                .found_sources
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&file_hash).map(|v| v.len()))
+                .unwrap_or(0);
+            if tcp_count > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        if let Ok(map) = rt.found_sources.lock()
+            && let Some(tcp_peers) = map.get(&file_hash)
+        {
+            for &p in tcp_peers {
+                if seen.insert(p) {
+                    peers.push((p.0, p.1, "eD2K Server"));
+                }
+            }
+        }
+
+        if let Ok(mut st) = rt.state.lock() {
+            if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id) {
+                dl.sources_total = dl.sources_total.max(peers.len() as u32);
+                dl.status = if peers.is_empty() {
+                    DownloadStatus::Waiting
+                } else {
+                    DownloadStatus::Downloading
+                };
+            }
+            st.push_log(
+                LogLevel::Info,
+                "Download",
+                format!(
+                    "Found {} HighID peer source(s) for {} ({}).",
+                    peers.len(),
+                    file_name,
+                    format_bytes(file_size)
+                ),
+            );
+        }
+
+        // 2. Concurrent multi-peer download (up to 4 simultaneous HighID peers sharing block claims)
+        let shared = Arc::new(Mutex::new(network::SharedDownloadContext {
+            store,
+            snap,
+            claimed_blocks: HashSet::new(),
+        }));
+
+        for round in 0..2 {
+            let already_done = shared
+                .lock()
+                .map(|c| c.snap.bitmap.completed_bytes() >= file_size)
+                .unwrap_or(true);
+            if cancel.load(Ordering::Acquire)
+                || rt.shutdown.load(Ordering::Acquire)
+                || already_done
+                || peers.is_empty()
+            {
+                break;
+            }
+
+            let peer_queue = Arc::new(Mutex::new(VecDeque::from(peers.clone())));
+            let worker_count = peers.len().clamp(1, max_peers_per_file);
+            let per_peer_kbps = if max_dl_kbps > 0 {
+                (max_dl_kbps / worker_count as u32).max(1)
+            } else {
+                0
+            };
+
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                let q = peer_queue.clone();
+                let sh = shared.clone();
+                let rt_w = rt.clone();
+                let cancel_w = cancel.clone();
+                let nick_w = nick.clone();
+                let proxy_w = proxy.clone();
+                handles.push(std::thread::spawn(move || {
+                    while !cancel_w.load(Ordering::Acquire) && !rt_w.shutdown.load(Ordering::Acquire)
+                    {
+                        let done = sh
+                            .lock()
+                            .map(|c| c.snap.bitmap.completed_bytes() >= file_size)
+                            .unwrap_or(true);
+                        if done {
+                            break;
+                        }
+                        let next_peer = q.lock().ok().and_then(|mut dq| dq.pop_front());
+                        let Some((pip, pport, origin_label)) = next_peer else {
+                            break;
+                        };
+                        let peer_addr_str = format!("{pip}:{pport}");
+                        if let Ok(mut st) = rt_w.state.lock()
+                            && let Some(dl) =
+                                st.downloads.iter_mut().find(|d| d.id == download_id)
+                        {
+                            if let Some(p) = dl
+                                .active_peers
+                                .iter_mut()
+                                .find(|p| p.address == peer_addr_str)
+                            {
+                                p.status = "Connecting".to_string();
+                                p.speed_bps = 0;
+                                if p.origin.is_empty() {
+                                    p.origin = origin_label.to_string();
+                                }
+                            } else {
+                                dl.active_peers.push(PeerSourceInfo {
+                                    address: peer_addr_str.clone(),
+                                    user_name: String::new(),
+                                    client_version: String::new(),
+                                    origin: origin_label.to_string(),
+                                    remote_file_name: String::new(),
+                                    available_parts: Vec::new(),
+                                    status: "Connecting".to_string(),
+                                    speed_bps: 0,
+                                    downloaded_bytes: 0,
+                                });
+                            }
+                        }
+
+                        let mut last_ui_sync = Instant::now();
+                        let mut peer_bytes = 0u64;
+                        let res = network::download_from_peer_shared(
+                            pip,
+                            pport,
+                            &nick_w,
+                            client_port,
+                            user_hash,
+                            per_peer_kbps,
+                            proxy_w.as_ref(),
+                            &sh,
+                            &cancel_w,
+                            |upd, cur_snap| {
+                                peer_bytes += upd.bytes_received_delta;
+                                let has_meta = upd.user_name.is_some()
+                                    || upd.client_version.is_some()
+                                    || upd.remote_file_name.is_some()
+                                    || upd.available_parts.is_some();
+                                let should_sync = has_meta
+                                    || ((upd.bytes_received_delta > 0 || upd.queue_rank.is_some())
+                                        && last_ui_sync.elapsed() >= Duration::from_millis(120));
+                                if should_sync
+                                    && let Ok(mut st) = rt_w.state.lock()
+                                    && let Some(dl) =
+                                        st.downloads.iter_mut().find(|d| d.id == download_id)
+                                {
+                                    if let Some(p) = dl
+                                        .active_peers
+                                        .iter_mut()
+                                        .find(|p| p.address == peer_addr_str)
+                                    {
+                                        if let Some(u) = upd.user_name {
+                                            p.user_name = u;
+                                        }
+                                        if let Some(v) = upd.client_version {
+                                            p.client_version = v;
+                                        }
+                                        if let Some(rn) = upd.remote_file_name {
+                                            p.remote_file_name = rn;
+                                        }
+                                        if let Some(parts) = upd.available_parts {
+                                            p.available_parts = parts;
+                                        }
+                                        if upd.queue_rank.is_some() {
+                                            p.status = format!("On Queue (QR {})", upd.queue_rank.unwrap());
+                                        } else if upd.bytes_received_delta > 0 {
+                                            p.status = "Downloading".to_string();
+                                        }
+                                        if upd.speed_bps > 0 || upd.bytes_received_delta > 0 {
+                                            p.speed_bps = upd.speed_bps;
+                                        }
+                                        p.downloaded_bytes = peer_bytes;
+                                    }
+                                    if upd.bytes_received_delta > 0 {
+                                        dl.status = DownloadStatus::Downloading;
+                                        dl.sources_active = dl
+                                            .active_peers
+                                            .iter()
+                                            .filter(|p| p.status == "Downloading")
+                                            .count()
+                                            as u32;
+                                        dl.speed_bps =
+                                            dl.active_peers.iter().map(|p| p.speed_bps).sum();
+                                        dl.transferred = cur_snap.transferred_bytes;
+                                        dl.completed_bytes = cur_snap.bitmap.completed_bytes();
+                                        dl.gaps = cur_snap.bitmap.to_amule_gaps();
+                                        dl.bitmap = Some(cur_snap.bitmap.clone());
+                                        last_ui_sync = Instant::now();
+                                    }
+                                }
+                            },
+                        );
+
+                        if let Ok(mut st) = rt_w.state.lock()
+                            && let Some(dl) =
+                                st.downloads.iter_mut().find(|d| d.id == download_id)
+                        {
+                            if let Some(p) = dl
+                                .active_peers
+                                .iter_mut()
+                                .find(|p| p.address == peer_addr_str)
+                            {
+                                p.speed_bps = 0;
+                                p.downloaded_bytes = peer_bytes;
+                                p.status = match res {
+                                    Ok(got) if got > 0 => "Finished".to_string(),
+                                    Ok(_) => {
+                                        if p.status.starts_with("On Queue")
+                                            || p.status.starts_with("Queued")
+                                        {
+                                            p.status.clone()
+                                        } else {
+                                            "Idle".to_string()
+                                        }
+                                    }
+                                    Err(_) => "Unreachable".to_string(),
+                                };
+                            }
+                            dl.sources_active = dl
+                                .active_peers
+                                .iter()
+                                .filter(|p| p.status == "Downloading")
+                                .count() as u32;
+                            dl.speed_bps = dl.active_peers.iter().map(|p| p.speed_bps).sum();
+                        }
+                    }
+                }));
+            }
+
+            for h in handles {
+                let _ = h.join();
+            }
+
+            // Durable flush after each round
+            if let Ok(mut ctx) = shared.lock() {
+                let network::SharedDownloadContext { store, snap, .. } = &mut *ctx;
+                let _ = store.flush_durable(snap);
+                if let Ok(mut st) = rt.state.lock()
+                    && let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id)
+                {
+                    dl.transferred = snap.transferred_bytes;
+                    dl.completed_bytes = snap.bitmap.completed_bytes();
+                    dl.gaps = snap.bitmap.to_amule_gaps();
+                    dl.bitmap = Some(snap.bitmap.clone());
+                }
+            }
+            let _ = round;
+        }
+
+        // Unwrap SharedDownloadContext cleanly (all worker threads have joined)
+        let Ok(mutex) = Arc::try_unwrap(shared) else {
+            return;
+        };
+        let Ok(ctx) = mutex.into_inner() else {
+            return;
+        };
+        let mut store = ctx.store;
+        let mut snap = ctx.snap;
+
+        // 3. Verify MD4 & Atomically Finalize if all bytes downloaded!
+        if snap.bitmap.completed_bytes() >= file_size && file_size > 0 {
+            let mut all_ok = true;
+            for c in 0..snap.bitmap.chunk_count {
+                if snap.bitmap.chunk_count == 1 || c < snap.ed2k_part_hashes.len() {
+                    match store.verify_chunk(c, &mut snap) {
+                        Ok(true) => {}
+                        Ok(false) => all_ok = false,
+                        Err(_) => all_ok = false,
+                    }
+                }
+            }
+
+            if all_ok {
+                match store.finalize(&mut snap, &incoming_dir) {
+                    Ok(final_path) => {
+                        if let Ok(mut st) = rt.state.lock() {
+                            if let Some(dl) =
+                                st.downloads.iter_mut().find(|d| d.id == download_id)
+                            {
+                                dl.status = DownloadStatus::Complete;
+                                dl.completed_bytes = file_size;
+                                dl.transferred = snap.transferred_bytes.max(file_size);
+                                dl.speed_bps = 0;
+                                dl.sources_active = 0;
+                                dl.gaps.clear();
+                                dl.bitmap = Some(snap.bitmap.clone());
+                                dl.source_met_path = Some(final_path.clone());
+                            }
+                            if !st.shared_files.iter().any(|sf| sf.file_hash == file_hash) {
+                                let sid = st.alloc_id();
+                                st.shared_files.push(SharedFile {
+                                    id: sid,
+                                    file_name: file_name.clone(),
+                                    file_path: Some(final_path.clone()),
+                                    file_hash,
+                                    part_hashes: snap.ed2k_part_hashes.clone(),
+                                    aich_hash: None,
+                                    file_size,
+                                    file_type: infer_file_type(&file_name),
+                                    priority: Priority::Auto,
+                                    requests: 0,
+                                    accepted_requests: 0,
+                                    transferred_total: 0,
+                                    last_modified: chrono::Utc::now().timestamp() as u32,
+                                });
+                            }
+                            st.push_log(
+                                LogLevel::Success,
+                                "Download",
+                                format!(
+                                    "Completed & MD4-verified {} ({}) -> {}",
+                                    file_name,
+                                    format_bytes(file_size),
+                                    final_path.display()
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        if let Ok(mut st) = rt.state.lock() {
+                            st.push_log(
+                                LogLevel::Error,
+                                "Download",
+                                format!("Finalize failed for {file_name}: {e}"),
+                            );
+                        }
+                    }
+                }
+            } else if let Ok(mut st) = rt.state.lock() {
+                if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id) {
+                    dl.status = DownloadStatus::Waiting;
+                    dl.completed_bytes = snap.bitmap.completed_bytes();
+                    dl.gaps = snap.bitmap.to_amule_gaps();
+                    dl.bitmap = Some(snap.bitmap.clone());
+                }
+                st.push_log(
+                    LogLevel::Warning,
+                    "Download",
+                    format!("MD4 verification failed for {file_name}; corrupt chunk reset."),
+                );
+            }
+        } else if let Ok(mut st) = rt.state.lock()
+            && let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id)
+            && dl.status == DownloadStatus::Downloading
+        {
+            dl.status = if cancel.load(Ordering::Acquire) {
+                DownloadStatus::Paused
+            } else {
+                DownloadStatus::Waiting
+            };
+            dl.speed_bps = 0;
+            dl.sources_active = 0;
+        }
+    });
+}
+
+fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
+    let state_lock = &rt.state;
+    let shutdown = &rt.shutdown;
+    match req {
+        RpcRequest::Ping => {
+            let uptime = state_lock
+                .lock()
+                .map(|s| s.started_at.elapsed().as_secs())
+                .unwrap_or(0);
+            RpcResponse::Pong {
+                pid: std::process::id(),
+                uptime_secs: uptime,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            }
+        }
+        RpcRequest::GetState => {
+            let snap = state_lock.lock().unwrap().snapshot();
+            RpcResponse::State {
+                message: None,
+                is_error: false,
+                snapshot: Box::new(snap),
+            }
+        }
+        RpcRequest::ImportPath { path } => {
+            let p = PathBuf::from(&path);
+            let next_id = state_lock.lock().unwrap().next_id;
+            let data = if p.is_dir() {
+                amule::import_amule_directory(&p, next_id)
+            } else {
+                amule::import_single_file(&p, next_id)
+            };
+            let mut st = state_lock.lock().unwrap();
+            let (msg, is_err) = st.apply_imported(data);
+            RpcResponse::State {
+                message: Some(msg),
+                is_error: is_err,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::GenerateDemoAmule => {
+            let sample_dir = std::env::temp_dir().join("rmule_demo_amule_profile");
+            match amule::generate_sample_amule_dir(&sample_dir) {
+                Ok(()) => {
+                    let next_id = state_lock.lock().unwrap().next_id;
+                    let data = amule::import_amule_directory(&sample_dir, next_id);
+                    let mut st = state_lock.lock().unwrap();
+                    let (msg, is_err) = st.apply_imported(data);
+                    RpcResponse::State {
+                        message: Some(msg),
+                        is_error: is_err,
+                        snapshot: Box::new(st.snapshot()),
+                    }
+                }
+                Err(e) => RpcResponse::Error {
+                    message: format!("Failed to generate demo profile: {e}"),
+                },
+            }
+        }
+        RpcRequest::AddEd2kLinks { text } => {
+            let links = ed2k::parse_ed2k_links_from_text(&text);
+            if links.is_empty() {
+                let st = state_lock.lock().unwrap();
+                return RpcResponse::State {
+                    message: Some("No valid ed2k:// link found.".to_string()),
+                    is_error: true,
+                    snapshot: Box::new(st.snapshot()),
+                };
+            }
+            let mut st = state_lock.lock().unwrap();
+            let mut added_files = 0usize;
+            let mut added_servers = 0usize;
+            for link in links {
+                match link {
+                    ed2k::Ed2kLink::File {
+                        name,
+                        size,
+                        hash,
+                        aich_hash,
+                        part_hashes,
+                        ..
+                    } => {
+                        if !st.downloads.iter().any(|d| d.file_hash == hash) {
+                            let id = st.alloc_id();
+                            let file_type = infer_file_type(&name);
+                            let gaps = if size > 0 {
+                                vec![GapRange {
+                                    start: 0,
+                                    end: size - 1,
+                                }]
+                            } else {
+                                Vec::new()
+                            };
+                            st.downloads.push(DownloadItem {
+                                id,
+                                file_name: name,
+                                part_file_name: Some(format!(
+                                    "{}.rmpart",
+                                    crate::rmule::model::encode_hex_upper(&hash)
+                                )),
+                                source_met_path: None,
+                                file_hash: hash,
+                                part_hashes,
+                                aich_hash,
+                                file_size: size,
+                                transferred: 0,
+                                completed_bytes: 0,
+                                gaps,
+                                status: DownloadStatus::Waiting,
+                                priority: Priority::Normal,
+                                category: 0,
+                                file_type,
+                                speed_bps: 0,
+                                sources_total: 0,
+                                sources_active: 0,
+                                active_peers: Vec::new(),
+                                last_seen_complete: None,
+                                added_timestamp: chrono::Utc::now().timestamp() as u32,
+                                raw_tags: Vec::new(),
+                                bitmap: Some(TransferBitmap::new(size)),
+                                is_native_rmdl: true,
+                            });
+                            added_files += 1;
+                        }
+                    }
+                    ed2k::Ed2kLink::Server { ip, port } => {
+                        if let Ok(ipv4) = ip.parse::<Ipv4Addr>()
+                            && !st.servers.iter().any(|s| s.ip == ipv4 && s.port == port)
+                        {
+                            let id = st.alloc_id();
+                            st.servers.push(ServerEntry {
+                                id,
+                                name: format!("Server {ipv4}:{port}"),
+                                description: "Added via ed2k:// link".to_string(),
+                                ip: ipv4,
+                                port,
+                                dyn_ip: None,
+                                users: 0,
+                                max_users: 0,
+                                low_id_users: 0,
+                                files: 0,
+                                soft_files: 0,
+                                hard_files: 0,
+                                ping_ms: None,
+                                fail_count: 0,
+                                priority: Priority::Normal,
+                                version: String::new(),
+                                is_static: false,
+                                connected: false,
+                                udp_flags: 0,
+                                aux_ports: None,
+                            });
+                            added_servers += 1;
+                        }
+                    }
+                    ed2k::Ed2kLink::ServerList { url } | ed2k::Ed2kLink::NodesList { url } => {
+                        if !st.server_urls.contains(&url) {
+                            st.server_urls.push(url);
+                        }
+                    }
+                }
+            }
+            let msg = format!(
+                "Added {added_files} download(s) and {added_servers} server(s) via rmuled."
+            );
+            st.push_log(LogLevel::Success, "eD2K", msg.clone());
+            RpcResponse::State {
+                message: Some(msg),
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::DownloadAction { id, action } => {
+            let mut should_spawn = false;
+            {
+                let mut st = state_lock.lock().unwrap();
+                match action {
+                    DownloadAction::Resume => {
+                        if let Err(warn_msg) = check_all_download_volumes(&st.config) {
+                            st.disk_space_warning = Some(warn_msg.clone());
+                            st.push_log(LogLevel::Error, "DiskGuard", warn_msg.clone());
+                            return RpcResponse::State {
+                                message: Some(warn_msg),
+                                is_error: true,
+                                snapshot: Box::new(st.snapshot()),
+                            };
+                        }
+                        if let Some(d) = st.downloads.iter_mut().find(|d| d.id == id)
+                            && d.status != DownloadStatus::Complete
+                        {
+                            d.status = DownloadStatus::Downloading;
+                            should_spawn = true;
+                        }
+                    }
+                    DownloadAction::Pause => {
+                        if let Ok(cancels) = rt.download_cancels.lock()
+                            && let Some(flag) = cancels.get(&id)
+                        {
+                            flag.store(true, Ordering::Release);
+                        }
+                        if let Some(d) = st.downloads.iter_mut().find(|d| d.id == id) {
+                            d.status = DownloadStatus::Paused;
+                            d.speed_bps = 0;
+                            d.sources_active = 0;
+                        }
+                    }
+                    DownloadAction::CyclePriority => {
+                        if let Some(d) = st.downloads.iter_mut().find(|d| d.id == id) {
+                            d.priority = d.priority.cycle();
+                        }
+                    }
+                    DownloadAction::SetPriority(prio) => {
+                        if let Some(d) = st.downloads.iter_mut().find(|d| d.id == id) {
+                            d.priority = prio;
+                        }
+                    }
+                    DownloadAction::Remove => {
+                        if let Ok(cancels) = rt.download_cancels.lock()
+                            && let Some(flag) = cancels.get(&id)
+                        {
+                            flag.store(true, Ordering::Release);
+                        }
+                        let removed_info = st
+                            .downloads
+                            .iter()
+                            .find(|d| d.id == id)
+                            .map(|d| (d.file_hash, d.status.clone(), d.source_met_path.clone()));
+                        if let Some((h, status, met_path)) = removed_info {
+                            if status != DownloadStatus::Complete {
+                                if !st.cancelled_hashes.contains(&h) {
+                                    st.cancelled_hashes.push(h);
+                                }
+                                // Delete .rmdl, .rmdl.tmp, and .rmpart from TempDir so cancelled tasks never resurrect on restart
+                                let temp_dir = PathBuf::from(&st.config.temp_dir);
+                                let hex = encode_hex_upper(&h);
+                                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmdl")));
+                                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmdl.tmp")));
+                                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmpart")));
+                                if let Some(p) = met_path
+                                    && p.extension().and_then(|e| e.to_str()) == Some("rmdl")
+                                {
+                                    let _ = fs::remove_file(p);
+                                }
+                            }
+                        }
+                        st.downloads.retain(|d| d.id != id);
+                    }
+                }
+            }
+            if should_spawn {
+                spawn_download_worker(rt.clone(), id);
+            }
+            let st = state_lock.lock().unwrap();
+            RpcResponse::State {
+                message: None,
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::ClearCompletedDownloads => {
+            let mut st = state_lock.lock().unwrap();
+            let before = st.downloads.len();
+            st.downloads.retain(|d| d.status != DownloadStatus::Complete);
+            let cleared = before.saturating_sub(st.downloads.len());
+            let msg = format!("Cleared {cleared} completed download(s) from list.");
+            if cleared > 0 {
+                st.push_log(LogLevel::Info, "Transfers", msg.clone());
+            }
+            RpcResponse::State {
+                message: Some(msg),
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::DropDownloadSource {
+            download_id,
+            peer_address,
+        } => {
+            let mut st = state_lock.lock().unwrap();
+            if let Some(d) = st.downloads.iter_mut().find(|d| d.id == download_id) {
+                d.active_peers.retain(|p| p.address != peer_address);
+                d.sources_active = d
+                    .active_peers
+                    .iter()
+                    .filter(|p| p.status == "Downloading")
+                    .count() as u32;
+                d.sources_total = d.sources_total.min(d.active_peers.len() as u32);
+            }
+            RpcResponse::State {
+                message: Some(format!("Dropped source {peer_address}.")),
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::DropUnreachableSources { download_id } => {
+            let mut st = state_lock.lock().unwrap();
+            let mut dropped = 0usize;
+            if let Some(d) = st.downloads.iter_mut().find(|d| d.id == download_id) {
+                let before = d.active_peers.len();
+                d.active_peers.retain(|p| {
+                    !matches!(p.status.as_str(), "Unreachable" | "Idle" | "Finished")
+                });
+                dropped = before.saturating_sub(d.active_peers.len());
+            }
+            RpcResponse::State {
+                message: Some(format!("Dropped {dropped} unreachable/idle source(s).")),
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::SetDownloadCategory {
+            download_id,
+            category,
+        } => {
+            let mut st = state_lock.lock().unwrap();
+            if let Some(d) = st.downloads.iter_mut().find(|d| d.id == download_id) {
+                d.category = category;
+            }
+            RpcResponse::State {
+                message: None,
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::SaveAllRmdl => {
+            let mut st = state_lock.lock().unwrap();
+            let (msg, is_err) = st.save_all_rmdl();
+            RpcResponse::State {
+                message: Some(msg),
+                is_error: is_err,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::LoadRmdlDir { dir } => {
+            let p = PathBuf::from(&dir);
+            let (loaded, warnings) = load_rmdl_directory(&p);
+            let mut st = state_lock.lock().unwrap();
+            let mut existing: HashSet<[u8; 16]> =
+                st.downloads.iter().map(|d| d.file_hash).collect();
+            let mut added = 0usize;
+            for (path, snap) in loaded {
+                if existing.insert(snap.ed2k_md4) {
+                    let id = st.alloc_id();
+                    st.downloads.push(snap.to_download_item(id, Some(path)));
+                    added += 1;
+                }
+            }
+            for w in &warnings {
+                st.push_log(LogLevel::Warning, "RMDF", w.clone());
+            }
+            let msg = format!("Loaded {added} native .rmdl task(s) from {}", p.display());
+            st.push_log(LogLevel::Success, "RMDF", msg.clone());
+            RpcResponse::State {
+                message: Some(msg),
+                is_error: !warnings.is_empty() && added == 0,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::AddServer { name, ip, port } => {
+            let mut st = state_lock.lock().unwrap();
+            let id = st.alloc_id();
+            let label = if name.trim().is_empty() {
+                format!("{ip}:{port}")
+            } else {
+                name
+            };
+            st.servers.push(ServerEntry {
+                id,
+                name: label.clone(),
+                description: "Added in rMule".to_string(),
+                ip,
+                port,
+                dyn_ip: None,
+                users: 0,
+                max_users: 0,
+                low_id_users: 0,
+                files: 0,
+                soft_files: 0,
+                hard_files: 0,
+                ping_ms: None,
+                fail_count: 0,
+                priority: Priority::Normal,
+                version: String::new(),
+                is_static: true,
+                connected: false,
+                udp_flags: 0,
+                aux_ports: None,
+            });
+            let msg = format!("Added eD2K server {label} ({ip}:{port})");
+            st.push_log(LogLevel::Success, "Servers", msg.clone());
+            RpcResponse::State {
+                message: Some(msg),
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::RemoveServer { id } => {
+            let mut st = state_lock.lock().unwrap();
+            st.servers.retain(|s| s.id != id);
+            RpcResponse::State {
+                message: None,
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::ProbeServer { id } => {
+            let Some((reachable, message)) = connect_single_server(id, rt) else {
+                return RpcResponse::Error {
+                    message: format!("Server id {id} not found"),
+                };
+            };
+            let st = state_lock.lock().unwrap();
+            RpcResponse::State {
+                message: Some(message),
+                is_error: !reachable,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::ProbeServerStats { id } => {
+            let target = {
+                let st = state_lock.lock().unwrap();
+                st.servers
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| (s.name.clone(), s.ip, s.port))
+            };
+            let Some((name, ip, port)) = target else {
+                return RpcResponse::Error {
+                    message: format!("Server id {id} not found"),
+                };
+            };
+            let res = network::query_server_udp_stats(id, ip, port);
+            let mut st = state_lock.lock().unwrap();
+            if let Some(srv) = st.servers.iter_mut().find(|s| s.id == id) {
+                if res.reachable {
+                    srv.ping_ms = res.latency_ms;
+                    if let Some(u) = res.users {
+                        srv.users = u;
+                    }
+                    if let Some(f) = res.files {
+                        srv.files = f;
+                    }
+                    if let Some(m) = res.max_users {
+                        srv.max_users = m;
+                    }
+                    if let Some(sf) = res.soft_files {
+                        srv.soft_files = sf;
+                    }
+                    if let Some(hf) = res.hard_files {
+                        srv.hard_files = hf;
+                    }
+                    if let Some(li) = res.low_id_users {
+                        srv.low_id_users = li;
+                    }
+                    srv.fail_count = 0;
+                    st.push_log(LogLevel::Success, "Servers", format!("{name}: {}", res.message));
+                } else {
+                    srv.fail_count += 1;
+                    st.push_log(LogLevel::Warning, "Servers", format!("{name}: {}", res.message));
+                }
+            }
+            RpcResponse::State {
+                message: Some(format!("{name}: {}", res.message)),
+                is_error: !res.reachable,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::RefreshServerStats => {
+            let targets: Vec<(u64, Ipv4Addr, u16)> = {
+                let st = state_lock.lock().unwrap();
+                st.servers.iter().map(|s| (s.id, s.ip, s.port)).collect()
+            };
+            let handles: Vec<_> = targets
+                .into_iter()
+                .map(|(id, ip, port)| {
+                    std::thread::spawn(move || network::query_server_udp_stats(id, ip, port))
+                })
+                .collect();
+            let results: Vec<_> = handles
+                .into_iter()
+                .filter_map(|h| h.join().ok())
+                .collect();
+
+            let mut updated = 0usize;
+            let mut st = state_lock.lock().unwrap();
+            for res in results {
+                if res.reachable
+                    && let Some(srv) = st.servers.iter_mut().find(|s| s.id == res.server_id)
+                {
+                    srv.ping_ms = res.latency_ms;
+                    if let Some(u) = res.users {
+                        srv.users = u;
+                    }
+                    if let Some(f) = res.files {
+                        srv.files = f;
+                    }
+                    if let Some(m) = res.max_users {
+                        srv.max_users = m;
+                    }
+                    if let Some(sf) = res.soft_files {
+                        srv.soft_files = sf;
+                    }
+                    if let Some(hf) = res.hard_files {
+                        srv.hard_files = hf;
+                    }
+                    if let Some(li) = res.low_id_users {
+                        srv.low_id_users = li;
+                    }
+                    srv.fail_count = 0;
+                    updated += 1;
+                }
+            }
+            let msg = format!(
+                "UDP status refresh completed: {updated}/{} servers responded with live users & files.",
+                st.servers.len()
+            );
+            st.push_log(
+                if updated > 0 { LogLevel::Success } else { LogLevel::Warning },
+                "Servers",
+                msg.clone(),
+            );
+            RpcResponse::State {
+                message: Some(msg),
+                is_error: updated == 0,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::BootstrapKad => {
+            let seeds = {
+                let st = state_lock.lock().unwrap();
+                st.kad_nodes.clone()
+            };
+            let res = kad::bootstrap_kad2(&seeds);
+            let mut st = state_lock.lock().unwrap();
+            st.kad_nodes = res.discovered_nodes;
+            if res.live_responders > 0 {
+                st.kad_state = ConnectionState::Connected;
+                st.push_log(LogLevel::Success, "Kad", res.message.clone());
+            } else {
+                st.kad_state = ConnectionState::Disconnected;
+                st.push_log(LogLevel::Warning, "Kad", res.message.clone());
+            }
+            RpcResponse::State {
+                message: Some(res.message),
+                is_error: res.live_responders == 0,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::RestoreDefaultServers => {
+            let mut st = state_lock.lock().unwrap();
+            let mut existing: HashSet<(Ipv4Addr, u16)> =
+                st.servers.iter().map(|s| (s.ip, s.port)).collect();
+            let mut added = 0usize;
+            for mut srv in defaults::default_servers(1) {
+                if existing.insert((srv.ip, srv.port)) {
+                    srv.id = st.alloc_id();
+                    st.servers.push(srv);
+                    added += 1;
+                }
+            }
+            let msg = format!("Restored {added} built-in default eD2K server(s).");
+            st.push_log(LogLevel::Success, "Servers", msg.clone());
+            RpcResponse::State {
+                message: Some(msg),
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::UpdateFromUrl { url } => {
+            let trimmed = url.trim().to_string();
+            match network::fetch_http_bytes(&trimmed) {
+                Ok(bytes) => {
+                    let is_nodes = trimmed.to_ascii_lowercase().contains("nodes.dat");
+                    if is_nodes {
+                        match amule::nodes_dat::parse_nodes_dat(&bytes) {
+                            Ok((ver, nodes)) => {
+                                let mut st = state_lock.lock().unwrap();
+                                let mut existing: HashSet<[u8; 16]> =
+                                    st.kad_nodes.iter().map(|n| n.kad_id).collect();
+                                let mut added = 0usize;
+                                for n in nodes {
+                                    if existing.insert(n.kad_id) {
+                                        st.kad_nodes.push(n);
+                                        added += 1;
+                                    }
+                                }
+                                let msg = format!(
+                                    "Updated Kad routing table from URL (v{ver}): +{added} new node(s)."
+                                );
+                                st.push_log(LogLevel::Success, "Kad", msg.clone());
+                                RpcResponse::State {
+                                    message: Some(msg),
+                                    is_error: false,
+                                    snapshot: Box::new(st.snapshot()),
+                                }
+                            }
+                            Err(e) => RpcResponse::Error {
+                                message: format!("Downloaded nodes.dat but failed to parse: {e}"),
+                            },
+                        }
+                    } else {
+                        match amule::server_met::parse_server_met(&bytes, 1) {
+                            Ok(servers) => {
+                                let mut st = state_lock.lock().unwrap();
+                                let mut existing: HashSet<(Ipv4Addr, u16)> =
+                                    st.servers.iter().map(|s| (s.ip, s.port)).collect();
+                                let mut added = 0usize;
+                                for mut s in servers {
+                                    if existing.insert((s.ip, s.port)) {
+                                        s.id = st.alloc_id();
+                                        st.servers.push(s);
+                                        added += 1;
+                                    }
+                                }
+                                let msg = format!(
+                                    "Updated server.met from {trimmed}: +{added} new server(s) ({} total).",
+                                    st.servers.len()
+                                );
+                                st.push_log(LogLevel::Success, "Servers", msg.clone());
+                                RpcResponse::State {
+                                    message: Some(msg),
+                                    is_error: false,
+                                    snapshot: Box::new(st.snapshot()),
+                                }
+                            }
+                            Err(e) => RpcResponse::Error {
+                                message: format!("Downloaded server.met but failed to parse: {e}"),
+                            },
+                        }
+                    }
+                }
+                Err(e) => RpcResponse::Error {
+                    message: format!("HTTP fetch failed for {trimmed}: {e}"),
+                },
+            }
+        }
+        RpcRequest::ToggleConnectAll { preferred_server_id } => {
+            let should_disconnect = {
+                let st = state_lock.lock().unwrap();
+                st.ed2k_state != ConnectionState::Disconnected
+                    || st.kad_state != ConnectionState::Disconnected
+            };
+            if should_disconnect {
+                rt.session_gen.fetch_add(1, Ordering::AcqRel);
+                if let Ok(mut tx) = rt.server_tx.lock() {
+                    *tx = None;
+                }
+                let mut st = state_lock.lock().unwrap();
+                st.ed2k_state = ConnectionState::Disconnected;
+                st.kad_state = ConnectionState::Disconnected;
+                st.connected_server_id = None;
+                st.client_id_label = "Not connected".to_string();
+                for s in &mut st.servers {
+                    s.connected = false;
+                }
+                st.push_log(LogLevel::Info, "Network", "Disconnected from eD2K and Kad.");
+                return RpcResponse::State {
+                    message: Some("Disconnected from networks.".to_string()),
+                    is_error: false,
+                    snapshot: Box::new(st.snapshot()),
+                };
+            }
+
+            let (should_bootstrap_kad, kad_seeds, candidates): (bool, Vec<KadNode>, Vec<u64>) = {
+                let mut st = state_lock.lock().unwrap();
+                if st.config.connect_ed2k && !st.servers.is_empty() {
+                    st.ed2k_state = ConnectionState::Connecting;
+                }
+                if st.config.connect_kad {
+                    st.kad_state = ConnectionState::Connecting;
+                }
+                let list = if st.config.connect_ed2k {
+                    let mut list = Vec::new();
+                    if let Some(pid) = preferred_server_id
+                        && st.servers.iter().any(|s| s.id == pid)
+                    {
+                        list.push(pid);
+                    }
+                    let mut rest: Vec<(u64, u32, bool, u32)> = st
+                        .servers
+                        .iter()
+                        .filter(|s| {
+                            Some(s.id) != preferred_server_id
+                                && (!st.config.auto_connect_static_only || s.is_static)
+                        })
+                        .map(|s| (s.id, s.fail_count, s.is_static, s.users))
+                        .collect();
+                    rest.sort_by(|a, b| {
+                        a.1.cmp(&b.1)
+                            .then_with(|| b.2.cmp(&a.2))
+                            .then_with(|| b.3.cmp(&a.3))
+                    });
+                    for (sid, _, _, _) in rest {
+                        list.push(sid);
+                    }
+                    list.truncate(5);
+                    list
+                } else {
+                    Vec::new()
+                };
+                (st.config.connect_kad, st.kad_nodes.clone(), list)
+            };
+
+            // Kick off real Kademlia2 UDP bootstrap in parallel when connect_kad is enabled
+            if should_bootstrap_kad {
+                let rt_kad = rt.clone();
+                std::thread::spawn(move || {
+                    let res = kad::bootstrap_kad2(&kad_seeds);
+                    if let Ok(mut st) = rt_kad.state.lock() {
+                        st.kad_nodes = res.discovered_nodes;
+                        if res.live_responders > 0 {
+                            st.kad_state = ConnectionState::Connected;
+                            st.push_log(LogLevel::Success, "Kad", res.message);
+                        } else {
+                            st.kad_state = ConnectionState::Disconnected;
+                            st.push_log(LogLevel::Warning, "Kad", res.message);
+                        }
+                    }
+                });
+            }
+
+            if candidates.is_empty() {
+                let st = state_lock.lock().unwrap();
+                return RpcResponse::State {
+                    message: Some(
+                        "No eD2K servers configured yet. Add one in Networks or import from aMule."
+                            .to_string(),
+                    ),
+                    is_error: true,
+                    snapshot: Box::new(st.snapshot()),
+                };
+            }
+
+            let mut last_msg = "Failed to connect to any eD2K server.".to_string();
+            for sid in candidates {
+                if let Some((reachable, msg)) = connect_single_server(sid, rt) {
+                    last_msg = msg;
+                    if reachable {
+                        let st = state_lock.lock().unwrap();
+                        return RpcResponse::State {
+                            message: Some(last_msg),
+                            is_error: false,
+                            snapshot: Box::new(st.snapshot()),
+                        };
+                    }
+                }
+            }
+            let st = state_lock.lock().unwrap();
+            RpcResponse::State {
+                message: Some(last_msg),
+                is_error: true,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::AddLocalSharedFile { path } => {
+            let p = Path::new(&path);
+            match ed2k::compute_ed2k_hash_file(p) {
+                Ok((root_hash, part_hashes, size)) => {
+                    let file_name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "shared_file".to_string());
+                    let file_type = infer_file_type(&file_name);
+                    let mut st = state_lock.lock().unwrap();
+                    let id = st.alloc_id();
+                    st.shared_files.push(SharedFile {
+                        id,
+                        file_name: file_name.clone(),
+                        file_path: Some(p.to_path_buf()),
+                        file_hash: root_hash,
+                        part_hashes,
+                        aich_hash: None,
+                        file_size: size,
+                        file_type,
+                        priority: Priority::Auto,
+                        requests: 0,
+                        accepted_requests: 0,
+                        transferred_total: 0,
+                        last_modified: chrono::Utc::now().timestamp() as u32,
+                    });
+                    let msg = format!(
+                        "Computed eD2K MD4 hash for {file_name} ({})",
+                        format_bytes(size)
+                    );
+                    st.push_log(LogLevel::Success, "Hasher", msg.clone());
+                    RpcResponse::State {
+                        message: Some(msg),
+                        is_error: false,
+                        snapshot: Box::new(st.snapshot()),
+                    }
+                }
+                Err(e) => RpcResponse::Error {
+                    message: format!("Failed hashing {}: {e}", p.display()),
+                },
+            }
+        }
+        RpcRequest::RemoveSharedFile { id } => {
+            let mut st = state_lock.lock().unwrap();
+            st.shared_files.retain(|f| f.id != id);
+            RpcResponse::State {
+                message: None,
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::StartSearch {
+            query,
+            scope,
+            file_type,
+        } => {
+            let trimmed = query.trim().to_string();
+            if trimmed.is_empty() && scope != SearchScope::LocalLibrary {
+                let st = state_lock.lock().unwrap();
+                return RpcResponse::State {
+                    message: Some("Enter a search keyword first.".to_string()),
+                    is_error: true,
+                    snapshot: Box::new(st.snapshot()),
+                };
+            }
+
+            let search_id = {
+                let mut st = state_lock.lock().unwrap();
+                let sid = st.alloc_id();
+                st.searches.push(SearchSession {
+                    id: sid,
+                    query: if trimmed.is_empty() {
+                        "*".to_string()
+                    } else {
+                        trimmed.clone()
+                    },
+                    scope,
+                    file_type: file_type.clone(),
+                    progress: if scope == SearchScope::LocalLibrary {
+                        100
+                    } else {
+                        5
+                    },
+                    in_progress: scope != SearchScope::LocalLibrary,
+                    status_text: format!("Starting {} search...", scope.label()),
+                    results: Vec::new(),
+                });
+                sid
+            };
+
+            match scope {
+                SearchScope::LocalLibrary => {
+                    let mut st = state_lock.lock().unwrap();
+                    let q_lower = trimmed.to_ascii_lowercase();
+                    let mut matches = Vec::new();
+                    for sf in &st.shared_files {
+                        if (q_lower.is_empty()
+                            || sf.file_name.to_ascii_lowercase().contains(&q_lower))
+                            && (file_type == "All"
+                                || sf.file_type.eq_ignore_ascii_case(&file_type))
+                        {
+                            matches.push(SearchResult {
+                                file_name: sf.file_name.clone(),
+                                file_size: sf.file_size,
+                                file_hash: sf.file_hash,
+                                file_type: sf.file_type.clone(),
+                                sources: sf.requests.max(1),
+                                complete_sources: sf.accepted_requests.max(1),
+                                origin: "Local Shared".to_string(),
+                            });
+                        }
+                    }
+                    for dl in &st.downloads {
+                        if (q_lower.is_empty()
+                            || dl.file_name.to_ascii_lowercase().contains(&q_lower))
+                            && (file_type == "All"
+                                || dl.file_type.eq_ignore_ascii_case(&file_type))
+                        {
+                            matches.push(SearchResult {
+                                file_name: dl.file_name.clone(),
+                                file_size: dl.file_size,
+                                file_hash: dl.file_hash,
+                                file_type: dl.file_type.clone(),
+                                sources: dl.sources_total.max(1),
+                                complete_sources: dl.sources_active,
+                                origin: "Local Queue".to_string(),
+                            });
+                        }
+                    }
+                    if let Some(sess) = st.searches.iter_mut().find(|s| s.id == search_id) {
+                        merge_search_results(sess, matches);
+                        sess.progress = 100;
+                        sess.in_progress = false;
+                        sess.status_text =
+                            format!("Local library: {} match(es).", sess.results.len());
+                    }
+                    RpcResponse::State {
+                        message: None,
+                        is_error: false,
+                        snapshot: Box::new(st.snapshot()),
+                    }
+                }
+                SearchScope::LocalServer => {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    if let Ok(mut map) = rt.search_cancels.lock() {
+                        map.insert(search_id, cancel.clone());
+                    }
+                    let rt_bg = rt.clone();
+                    let q_bg = trimmed.clone();
+                    let ft_bg = file_type.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(mut st) = rt_bg.state.lock()
+                            && let Some(sess) = st.searches.iter_mut().find(|s| s.id == search_id)
+                        {
+                            sess.progress = 15;
+                            sess.status_text = "Connecting to eD2K server...".to_string();
+                        }
+                        if !ensure_server_connected_for_work(&rt_bg) {
+                            if let Ok(mut st) = rt_bg.state.lock()
+                                && let Some(sess) =
+                                    st.searches.iter_mut().find(|s| s.id == search_id)
+                            {
+                                sess.progress = 100;
+                                sess.in_progress = false;
+                                sess.status_text =
+                                    "Could not connect to an eD2K server.".to_string();
+                            }
+                            return;
+                        }
+
+                        rt_bg
+                            .active_local_search_id
+                            .store(search_id, Ordering::Release);
+                        let pkt = network::build_tcp_search_packet(&q_bg, &ft_bg);
+                        let sent_ok = rt_bg
+                            .server_tx
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| g.as_mut().map(|tx| tx.write_all(&pkt).is_ok()))
+                            .unwrap_or(false);
+
+                        if !sent_ok {
+                            if let Ok(mut st) = rt_bg.state.lock()
+                                && let Some(sess) =
+                                    st.searches.iter_mut().find(|s| s.id == search_id)
+                            {
+                                sess.progress = 100;
+                                sess.in_progress = false;
+                                sess.status_text =
+                                    "Failed sending OP_SEARCHREQUEST to server.".to_string();
+                            }
+                            return;
+                        }
+
+                        if let Ok(mut st) = rt_bg.state.lock()
+                            && let Some(sess) = st.searches.iter_mut().find(|s| s.id == search_id)
+                        {
+                            sess.progress = 35;
+                            sess.status_text = "Waiting for server OP_SEARCHRESULT...".to_string();
+                        }
+
+                        let start = Instant::now();
+                        let max_wait = Duration::from_secs(5);
+                        while start.elapsed() < max_wait
+                            && !cancel.load(Ordering::Acquire)
+                            && !rt_bg.shutdown.load(Ordering::Acquire)
+                        {
+                            std::thread::sleep(Duration::from_millis(200));
+                            let mut done = false;
+                            if let Ok(mut st) = rt_bg.state.lock() {
+                                if let Some(sess) =
+                                    st.searches.iter_mut().find(|s| s.id == search_id)
+                                {
+                                    if !sess.in_progress {
+                                        done = true;
+                                    } else {
+                                        let ratio = (start.elapsed().as_secs_f32()
+                                            / max_wait.as_secs_f32())
+                                        .clamp(0.0, 1.0);
+                                        sess.progress = (35.0 + ratio * 60.0) as u8;
+                                    }
+                                } else {
+                                    done = true;
+                                }
+                            }
+                            if done {
+                                break;
+                            }
+                        }
+
+                        if let Ok(mut st) = rt_bg.state.lock()
+                            && let Some(sess) = st.searches.iter_mut().find(|s| s.id == search_id)
+                            && sess.in_progress
+                        {
+                            sess.progress = 100;
+                            sess.in_progress = false;
+                            sess.status_text = if cancel.load(Ordering::Acquire) {
+                                "Search stopped.".to_string()
+                            } else {
+                                format!("Server search complete: {} result(s).", sess.results.len())
+                            };
+                        }
+                    });
+                    let st = state_lock.lock().unwrap();
+                    RpcResponse::State {
+                        message: Some(format!("Started Local Server search for \"{trimmed}\"")),
+                        is_error: false,
+                        snapshot: Box::new(st.snapshot()),
+                    }
+                }
+                SearchScope::Kad => {
+                    let (kad_connected, seeds) = {
+                        let st = state_lock.lock().unwrap();
+                        (st.kad_state == ConnectionState::Connected, st.kad_nodes.clone())
+                    };
+                    if !kad_connected || seeds.is_empty() {
+                        let mut st = state_lock.lock().unwrap();
+                        let msg = format!(
+                            "Kad is disconnected ({} node(s)). Click Connect or Bootstrap Kad2 in Networks -> Kad Nodes first.",
+                            seeds.len()
+                        );
+                        if let Some(sess) = st.searches.iter_mut().find(|s| s.id == search_id) {
+                            sess.progress = 100;
+                            sess.in_progress = false;
+                            sess.status_text = msg.clone();
+                        }
+                        st.push_log(LogLevel::Warning, "Kad", msg.clone());
+                        return RpcResponse::State {
+                            message: Some(msg),
+                            is_error: true,
+                            snapshot: Box::new(st.snapshot()),
+                        };
+                    }
+
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    if let Ok(mut map) = rt.search_cancels.lock() {
+                        map.insert(search_id, cancel.clone());
+                    }
+                    let rt_bg = rt.clone();
+                    let q_bg = trimmed.clone();
+                    let ft_bg = file_type.clone();
+                    std::thread::spawn(move || {
+                        kad::run_kad2_keyword_search(
+                            &seeds,
+                            &q_bg,
+                            &ft_bg,
+                            &cancel,
+                            |pct, status, batch| {
+                                if let Ok(mut st) = rt_bg.state.lock()
+                                    && let Some(sess) =
+                                        st.searches.iter_mut().find(|s| s.id == search_id)
+                                {
+                                    if !batch.is_empty() {
+                                        merge_search_results(sess, batch);
+                                    }
+                                    sess.progress = pct;
+                                    sess.in_progress = pct < 100;
+                                    sess.status_text =
+                                        format!("{status} ({} result(s))", sess.results.len());
+                                }
+                            },
+                        );
+                    });
+                    let st = state_lock.lock().unwrap();
+                    RpcResponse::State {
+                        message: Some(format!("Started Kad2 DHT search for \"{trimmed}\"")),
+                        is_error: false,
+                        snapshot: Box::new(st.snapshot()),
+                    }
+                }
+                SearchScope::GlobalServers => {
+                    let (ed2k_connected, servers) = {
+                        let st = state_lock.lock().unwrap();
+                        (
+                            st.ed2k_state == ConnectionState::Connected,
+                            st.servers
+                                .iter()
+                                .map(|s| (s.name.clone(), s.ip, s.port))
+                                .collect::<Vec<_>>(),
+                        )
+                    };
+                    if !ed2k_connected {
+                        let mut st = state_lock.lock().unwrap();
+                        let msg = "eD2K is disconnected. Click Connect first before running a Global Servers search.".to_string();
+                        if let Some(sess) = st.searches.iter_mut().find(|s| s.id == search_id) {
+                            sess.progress = 100;
+                            sess.in_progress = false;
+                            sess.status_text = msg.clone();
+                        }
+                        st.push_log(LogLevel::Warning, "Search", msg.clone());
+                        return RpcResponse::State {
+                            message: Some(msg),
+                            is_error: true,
+                            snapshot: Box::new(st.snapshot()),
+                        };
+                    }
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    if let Ok(mut map) = rt.search_cancels.lock() {
+                        map.insert(search_id, cancel.clone());
+                    }
+                    let rt_bg = rt.clone();
+                    let q_bg = trimmed.clone();
+                    let ft_bg = file_type.clone();
+                    std::thread::spawn(move || {
+                        network::run_udp_global_search(
+                            &servers,
+                            &q_bg,
+                            &ft_bg,
+                            &cancel,
+                            |pct, status, batch| {
+                                if let Ok(mut st) = rt_bg.state.lock()
+                                    && let Some(sess) =
+                                        st.searches.iter_mut().find(|s| s.id == search_id)
+                                {
+                                    if !batch.is_empty() {
+                                        merge_search_results(sess, batch);
+                                    }
+                                    sess.progress = pct;
+                                    sess.in_progress = pct < 100;
+                                    sess.status_text =
+                                        format!("{status} ({} result(s))", sess.results.len());
+                                }
+                            },
+                        );
+                    });
+                    let st = state_lock.lock().unwrap();
+                    RpcResponse::State {
+                        message: Some(format!(
+                            "Started {} search for \"{trimmed}\"",
+                            scope.label()
+                        )),
+                        is_error: false,
+                        snapshot: Box::new(st.snapshot()),
+                    }
+                }
+            }
+        }
+        RpcRequest::StopSearch { search_id } => {
+            if let Ok(map) = rt.search_cancels.lock()
+                && let Some(flag) = map.get(&search_id)
+            {
+                flag.store(true, Ordering::Release);
+            }
+            let mut st = state_lock.lock().unwrap();
+            if let Some(sess) = st.searches.iter_mut().find(|s| s.id == search_id) {
+                sess.in_progress = false;
+                sess.progress = 100;
+                sess.status_text = format!("Stopped ({} result(s)).", sess.results.len());
+            }
+            RpcResponse::State {
+                message: None,
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::CloseSearch { search_id } => {
+            if let Ok(mut map) = rt.search_cancels.lock()
+                && let Some(flag) = map.remove(&search_id)
+            {
+                flag.store(true, Ordering::Release);
+            }
+            if rt.active_local_search_id.load(Ordering::Acquire) == search_id {
+                rt.active_local_search_id.store(0, Ordering::Release);
+            }
+            let mut st = state_lock.lock().unwrap();
+            st.searches.retain(|s| s.id != search_id);
+            RpcResponse::State {
+                message: None,
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::CloseAllSearches => {
+            if let Ok(mut map) = rt.search_cancels.lock() {
+                for flag in map.values() {
+                    flag.store(true, Ordering::Release);
+                }
+                map.clear();
+            }
+            rt.active_local_search_id.store(0, Ordering::Release);
+            let mut st = state_lock.lock().unwrap();
+            st.searches.clear();
+            RpcResponse::State {
+                message: None,
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::StartDownloadFromSearch {
+            file_name,
+            file_size,
+            file_hash,
+            file_type,
+            sources,
+        } => {
+            {
+                let mut st = state_lock.lock().unwrap();
+                if let Err(warn_msg) = check_all_download_volumes(&st.config) {
+                    st.disk_space_warning = Some(warn_msg.clone());
+                    st.push_log(LogLevel::Error, "DiskGuard", warn_msg.clone());
+                    return RpcResponse::State {
+                        message: Some(warn_msg),
+                        is_error: true,
+                        snapshot: Box::new(st.snapshot()),
+                    };
+                }
+            }
+            let (dl_id, already_existed, start_paused) = {
+                let mut st = state_lock.lock().unwrap();
+                let add_paused = st.config.add_downloads_paused;
+                let default_prio = if st.config.new_downloads_auto_priority {
+                    Priority::Auto
+                } else {
+                    Priority::Normal
+                };
+                if let Some(existing) = st.downloads.iter_mut().find(|d| d.file_hash == file_hash) {
+                    if existing.status != DownloadStatus::Complete {
+                        existing.status = DownloadStatus::Downloading;
+                    }
+                    (existing.id, true, false)
+                } else {
+                    let id = st.alloc_id();
+                    let gaps = if file_size > 0 {
+                        vec![GapRange {
+                            start: 0,
+                            end: file_size - 1,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    st.downloads.push(DownloadItem {
+                        id,
+                        file_name: file_name.clone(),
+                        part_file_name: Some(format!("{}.rmpart", encode_hex_upper(&file_hash))),
+                        source_met_path: None,
+                        file_hash,
+                        part_hashes: Vec::new(),
+                        aich_hash: None,
+                        file_size,
+                        transferred: 0,
+                        completed_bytes: 0,
+                        gaps,
+                        status: if add_paused {
+                            DownloadStatus::Paused
+                        } else {
+                            DownloadStatus::Downloading
+                        },
+                        priority: default_prio,
+                        category: 0,
+                        file_type: if file_type.is_empty() {
+                            infer_file_type(&file_name)
+                        } else {
+                            file_type
+                        },
+                        speed_bps: 0,
+                        sources_total: sources,
+                        sources_active: 0,
+                        active_peers: Vec::new(),
+                        last_seen_complete: None,
+                        added_timestamp: chrono::Utc::now().timestamp() as u32,
+                        raw_tags: Vec::new(),
+                        bitmap: Some(TransferBitmap::new(file_size)),
+                        is_native_rmdl: true,
+                    });
+                    st.push_log(
+                        LogLevel::Info,
+                        "Download",
+                        format!(
+                            "Queued {} ({}){}",
+                            file_name,
+                            format_bytes(file_size),
+                            if add_paused {
+                                " in paused mode."
+                            } else {
+                                " — querying eD2K sources..."
+                            }
+                        ),
+                    );
+                    (id, false, add_paused)
+                }
+            };
+
+            if !start_paused {
+                spawn_download_worker(rt.clone(), dl_id);
+            }
+
+            let st = state_lock.lock().unwrap();
+            let msg = if already_existed {
+                format!("Resumed download for {file_name}.")
+            } else {
+                format!("Started downloading {file_name} ({})...", format_bytes(file_size))
+            };
+            RpcResponse::State {
+                message: Some(msg),
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::AddFriend { name, ip, port } => {
+            let mut st = state_lock.lock().unwrap();
+            let already = st
+                .friends
+                .iter()
+                .any(|f| f.last_ip == Some(ip) && f.last_port == port);
+            let msg = if already {
+                format!("Peer {ip}:{port} is already in Friends.")
+            } else {
+                let fid = st.alloc_id();
+                let mut hash = [0u8; 16];
+                let ip_bytes = ip.octets();
+                hash[0..4].copy_from_slice(&ip_bytes);
+                hash[4..6].copy_from_slice(&port.to_le_bytes());
+                let now = chrono::Utc::now().timestamp() as u32;
+                let display = if name.trim().is_empty() {
+                    format!("Peer {ip}:{port}")
+                } else {
+                    name.trim().to_string()
+                };
+                st.friends.push(FriendEntry {
+                    id: fid,
+                    name: display.clone(),
+                    user_hash: hash,
+                    last_ip: Some(ip),
+                    last_port: port,
+                    last_seen: now,
+                    last_chatted: 0,
+                    has_friend_slot: false,
+                    messages: Vec::new(),
+                });
+                st.push_log(
+                    LogLevel::Success,
+                    "Friends",
+                    format!("Added peer {display} ({ip}:{port}) to Friends."),
+                );
+                format!("Added {display} to Friends.")
+            };
+            RpcResponse::State {
+                message: Some(msg),
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::ToggleFriendSlot { id } => {
+            let mut st = state_lock.lock().unwrap();
+            if let Some(f) = st.friends.iter_mut().find(|x| x.id == id) {
+                f.has_friend_slot = !f.has_friend_slot;
+            }
+            RpcResponse::State {
+                message: None,
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::SendFriendMessage { id, text } => {
+            let mut st = state_lock.lock().unwrap();
+            let ts = chrono::Local::now().format("%H:%M:%S").to_string();
+            if let Some(f) = st.friends.iter_mut().find(|x| x.id == id) {
+                f.messages.push(ChatMessage {
+                    from_self: true,
+                    timestamp: ts,
+                    text,
+                });
+                f.last_chatted = chrono::Utc::now().timestamp() as u32;
+            }
+            RpcResponse::State {
+                message: None,
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::UpdateConfig { config } => {
+            let mut st = state_lock.lock().unwrap();
+            st.config = config;
+            st.persist_config_best_effort();
+            st.push_log(
+                LogLevel::Success,
+                "Config",
+                "Updated & persisted rmule.toml in rmuled.",
+            );
+            RpcResponse::State {
+                message: Some("rMule preferences saved to rmule.toml.".to_string()),
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
+            }
+        }
+        RpcRequest::Shutdown => {
+            shutdown.store(true, Ordering::Release);
+            RpcResponse::Ack {
+                message: "rmuled shutting down cleanly (flushing .rmdl snapshots).".to_string(),
+            }
+        }
+    }
+}

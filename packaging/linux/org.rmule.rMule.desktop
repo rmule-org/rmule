@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=rMule
+GenericName=eD2K / Kademlia P2P Client
+Comment=Cross-platform eD2K and Kademlia2 P2P client built with Rust + GPUI Kit
+Exec=rmule %U
+Icon=rmule
+Terminal=false
+Categories=Network;P2P;FileTransfer;
+StartupWMClass=org.rmule.rMule
+MimeType=x-scheme-handler/ed2k;x-scheme-handler/magnet;
+Keywords=ed2k;amule;emule;kad;p2p;download;
