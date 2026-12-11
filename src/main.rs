@@ -150,7 +150,7 @@ fn main() {
                 };
 
                 let ipc_loop = initial_ipc.clone();
-                cx.spawn(async move |cx| {
+                cx.spawn(async move |cx: &mut AsyncApp| {
                     let rx = std::sync::Arc::new(std::sync::Mutex::new(tray_rx));
                     loop {
                         let rx_bg = rx.clone();
@@ -189,7 +189,7 @@ fn main() {
                 .detach();
 
                 if !tray_installed {
-                    cx.on_window_closed(|cx: &mut App| {
+                    cx.on_window_closed(|cx: &mut App, _| {
                         if cx.windows().is_empty() {
                             cx.quit();
                         }
