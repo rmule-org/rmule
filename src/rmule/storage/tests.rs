@@ -548,3 +548,50 @@ fn test_concurrent_save_rmdl_atomic_uses_unique_tmp_and_cleans_stale() {
     assert_eq!(loaded.len(), 1);
     assert!(!stale_pid_tmp.exists(), "stale .rmdl.<pid>.<seq>.tmp must be cleaned");
 }
+
+#[test]
+fn test_part_store_coalesce_preserves_trailing_bytes_on_same_offset_shorter_write() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let temp_dir = tmp.path().join("temp");
+    let mut expected = vec![0x11u8; 1000];
+    expected[..200].fill(0x22);
+    expected[300..500].fill(0x33);
+
+    let mut snap = RmdlSnapshot {
+        flags: 0,
+        status: DownloadStatus::Downloading,
+        priority: Priority::Normal,
+        category: 0,
+        file_size: 1000,
+        ed2k_md4: ed2k::md4_digest(&expected),
+        created_at: 1000,
+        updated_at: 1000,
+        last_seen_complete: 0,
+        transferred_bytes: 0,
+        file_name: "overlap.bin".to_string(),
+        target_dir: temp_dir.display().to_string(),
+        file_type: "Any".to_string(),
+        part_file_alias: None,
+        aich_hash: None,
+        blake3_root: None,
+        ed2k_part_hashes: Vec::new(),
+        blake3_chunk_hashes: Vec::new(),
+        bitmap: TransferBitmap::new(1000),
+        cached_peers: Vec::new(),
+        raw_tags: Vec::new(),
+    };
+
+    let mut store = PartStore::open(&temp_dir, &snap).expect("open store");
+    // 1. Write 0..1000 buffered in memory
+    store.write_slice(0, &vec![0x11u8; 1000], &mut snap).expect("write full");
+    // 2. Shorter write at exact same offset 0..200 must NOT clobber 200..1000
+    store.write_slice(0, &vec![0x22u8; 200], &mut snap).expect("write shorter same offset");
+    // 3. Interior overlapping write 300..500 must preserve surrounding bytes
+    store.write_slice(300, &vec![0x33u8; 200], &mut snap).expect("write interior");
+
+    assert!(store.verify_chunk(0, &mut snap).expect("verify chunk"));
+    let final_path = store
+        .finalize(&mut snap, &tmp.path().join("incoming"))
+        .expect("finalize");
+    assert_eq!(std::fs::read(final_path).unwrap(), expected);
+}
