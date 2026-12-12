@@ -1095,6 +1095,7 @@ fn spawn_live_ed2k_session(
                                             user_hash,
                                             max_upload_kbps,
                                             upload_queue_size,
+                                            obfuscation,
                                             shared_files,
                                             proxy,
                                         ) = {
@@ -1106,6 +1107,11 @@ fn spawn_live_ed2k_session(
                                                 st.identity.as_ref().map(|i| i.user_hash),
                                                 st.config.max_upload_kbps,
                                                 st.config.upload_queue_size as usize,
+                                                network::ObfuscationPolicy {
+                                                    supported: st.config.obfuscation_supported,
+                                                    requested: st.config.obfuscation_requested,
+                                                    required: st.config.obfuscation_required,
+                                                },
                                                 st.shared_files.clone(),
                                                 network::Socks5Config::from_rmule_config(
                                                     &st.config,
@@ -1136,6 +1142,7 @@ fn spawn_live_ed2k_session(
                                             max_upload_kbps,
                                             upload_queue_size,
                                             &rt_cb.upload_ctrl,
+                                            obfuscation,
                                             shared_files,
                                             &rt_cb.shutdown,
                                             |fname, bytes, speed| {
@@ -1513,6 +1520,7 @@ fn spawn_inbound_p2p_listener(rt: Arc<DaemonRuntime>) {
                             user_hash,
                             max_upload_kbps,
                             upload_queue_size,
+                            obfuscation,
                             shared_files,
                         ) = {
                             let st = rt_peer.state.lock().unwrap();
@@ -1522,6 +1530,11 @@ fn spawn_inbound_p2p_listener(rt: Arc<DaemonRuntime>) {
                                 st.identity.as_ref().map(|i| i.user_hash),
                                 st.config.max_upload_kbps,
                                 st.config.upload_queue_size as usize,
+                                network::ObfuscationPolicy {
+                                    supported: st.config.obfuscation_supported,
+                                    requested: st.config.obfuscation_requested,
+                                    required: st.config.obfuscation_required,
+                                },
                                 st.shared_files.clone(),
                             )
                         };
@@ -1534,6 +1547,7 @@ fn spawn_inbound_p2p_listener(rt: Arc<DaemonRuntime>) {
                             max_upload_kbps,
                             upload_queue_size,
                             &rt_peer.upload_ctrl,
+                            obfuscation,
                             shared_files,
                             &rt_peer.shutdown,
                             |fname, bytes, speed| {
