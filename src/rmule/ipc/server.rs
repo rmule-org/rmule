@@ -633,7 +633,9 @@ impl DaemonServer {
             spawn_remote_rpc_listener(self.runtime.clone(), bind_addr, password);
         }
 
-        while !self.runtime.shutdown.load(Ordering::Acquire) {
+        while !self.runtime.shutdown.load(Ordering::Acquire)
+            && !platform::signal_shutdown_requested()
+        {
             match listener.accept_nonblocking() {
                 Ok(Some(stream)) => {
                     let rt = self.runtime.clone();

@@ -210,11 +210,13 @@ pub fn connect(endpoint_path: &Path) -> io::Result<(LocalStream, Option<String>)
 
 #[cfg(windows)]
 fn generate_session_token() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let hash = crate::rmule::ed2k::md4_digest(format!("{now}:{pid}:rmuled").as_bytes());
-    crate::rmule::model::encode_hex_upper(&hash)
+    let mut bytes = [0u8; 16];
+    if crate::rmule::storage::platform::fill_os_random(&mut bytes).is_err() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        bytes = crate::rmule::ed2k::md4_digest(format!("{now}:{}:rmuled", std::process::id()).as_bytes());
+    }
+    crate::rmule::model::encode_hex_upper(&bytes)
 }

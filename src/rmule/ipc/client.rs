@@ -138,6 +138,19 @@ impl IpcClient {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Start a new session so closing the launching terminal (SIGHUP) does not kill rmuled
+            // SAFETY: `setsid()` is async-signal-safe and called in the forked child before exec.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+        }
+
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

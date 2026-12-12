@@ -224,6 +224,7 @@ fn main() {
         return;
     }
 
+    rmule::rmule::storage::platform::install_shutdown_signal_handler();
     let mut server = DaemonServer::new(endpoint.clone(), config_dir);
     if let Some(addr) = listen_addr {
         let pw = password.unwrap_or_default();

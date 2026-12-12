@@ -254,6 +254,75 @@ impl InstanceLock {
     }
 }
 
+static SIGNAL_SHUTDOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Returns true if `SIGTERM` or `SIGINT` has been received by this process.
+pub fn signal_shutdown_requested() -> bool {
+    SIGNAL_SHUTDOWN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Installs async-signal-safe `SIGTERM` / `SIGINT` handlers so `rmuled` flushes `.rmdl`,
+/// state, and config cleanly on Ctrl-C, `kill`, or launchd/systemd stop.
+pub fn install_shutdown_signal_handler() {
+    #[cfg(unix)]
+    {
+        extern "C" fn on_term_signal(_sig: libc::c_int) {
+            SIGNAL_SHUTDOWN.store(true, std::sync::atomic::Ordering::Release);
+        }
+        // SAFETY: `on_term_signal` only performs an atomic store (async-signal-safe).
+        unsafe {
+            libc::signal(libc::SIGTERM, on_term_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGINT, on_term_signal as *const () as libc::sighandler_t);
+        }
+    }
+}
+
+/// Fills `buf` with cryptographically secure random bytes from the OS CSPRNG
+/// (`/dev/urandom` on Unix, `SystemFunction036` / `RtlGenRandom` on Windows).
+pub fn fill_os_random(buf: &mut [u8]) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut f = File::open("/dev/urandom")?;
+        f.read_exact(buf)?;
+        Ok(())
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+        }
+        // SAFETY: `buf` is a valid writable slice of length `buf.len()`.
+        let ok = unsafe { SystemFunction036(buf.as_mut_ptr(), buf.len() as u32) };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::other("Windows RtlGenRandom failed"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod platform_security_tests {
+    use super::*;
+
+    #[test]
+    fn test_fill_os_random_produces_distinct_non_zero_tokens() {
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
+        fill_os_random(&mut a).expect("csprng a");
+        fill_os_random(&mut b).expect("csprng b");
+        assert_ne!(a, [0u8; 16]);
+        assert_ne!(b, [0u8; 16]);
+        assert_ne!(a, b);
+    }
+}
+
 /// Returns true if an `io::Error` indicates a cross-volume / cross-device rename error
 /// (`EXDEV` on Unix, `ERROR_NOT_SAME_DEVICE` on Windows).
 pub fn is_cross_device_error(err: &io::Error) -> bool {
