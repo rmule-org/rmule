@@ -328,10 +328,10 @@ pub fn decode_rmdl(data: &[u8]) -> RmdfResult<RmdlSnapshot> {
     ed2k_md4.copy_from_slice(&header[0x20..0x30]);
     let section_count = u32::from_le_bytes(header[0x38..0x3C].try_into().unwrap()) as usize;
 
-    let dir_end = HEADER_SIZE + section_count * SECTION_ENTRY_SIZE;
-    if dir_end > body_len {
+    if section_count > (body_len - HEADER_SIZE) / SECTION_ENTRY_SIZE {
         return Err(RmdfError::Corrupted("Section directory exceeds file bounds".into()));
     }
+    let dir_end = HEADER_SIZE + section_count * SECTION_ENTRY_SIZE;
 
     const MAX_RMDL_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024 * 1024; // 16 TiB
     const MIN_CHUNK_SIZE: u64 = 64 * 1024;
@@ -384,16 +384,15 @@ pub fn decode_rmdl(data: &[u8]) -> RmdfResult<RmdlSnapshot> {
         let entry = &data[off..off + SECTION_ENTRY_SIZE];
         let sec_type = u16::from_le_bytes(entry[0x00..0x02].try_into().unwrap());
         let sec_flags = u16::from_le_bytes(entry[0x02..0x04].try_into().unwrap());
-        let sec_offset = u64::from_le_bytes(entry[0x08..0x10].try_into().unwrap()) as usize;
+        let sec_offset = u64::from_le_bytes(entry[0x08..0x10].try_into().unwrap());
         let sec_len = u32::from_le_bytes(entry[0x10..0x14].try_into().unwrap()) as usize;
         let sec_crc = u32::from_le_bytes(entry[0x14..0x18].try_into().unwrap());
 
-        if sec_offset.saturating_add(sec_len) > body_len {
-            return Err(RmdfError::Corrupted(format!(
-                "Section 0x{sec_type:04X} out of bounds"
-            )));
-        }
-        let sec_bytes = &data[sec_offset..sec_offset + sec_len];
+        let sec_bytes = usize::try_from(sec_offset)
+            .ok()
+            .filter(|&start| start >= dir_end)
+            .and_then(|start| data[..body_len].get(start..)?.get(..sec_len))
+            .ok_or_else(|| RmdfError::Corrupted(format!("Section 0x{sec_type:04X} out of bounds")))?;
         let actual_scrc = crc32c(sec_bytes);
         if actual_scrc != sec_crc {
             return Err(RmdfError::ChecksumMismatch(
@@ -610,6 +609,9 @@ fn encode_progress_bitmap(bm: &TransferBitmap) -> RmdfResult<Vec<u8>> {
 fn decode_progress_bitmap(bytes: &[u8], bm: &mut TransferBitmap) -> RmdfResult<()> {
     let mut cur = Cursor::new(bytes);
     let chunk_count = read_u32(&mut cur)? as usize;
+    if chunk_count != bm.chunk_count {
+        return Err(RmdfError::Corrupted("chunk_count differs from RMDF geometry".into()));
+    }
     let chunk_bytes = chunk_count
         .checked_mul(2)
         .map(|b| b.div_ceil(8))
@@ -624,6 +626,9 @@ fn decode_progress_bitmap(bytes: &[u8], bm: &mut TransferBitmap) -> RmdfResult<(
     cur.read_exact(&mut chunk_bits)?;
 
     let block_count = read_u32(&mut cur)? as usize;
+    if block_count != bm.block_count {
+        return Err(RmdfError::Corrupted("block_count differs from RMDF geometry".into()));
+    }
     let block_bytes = block_count.div_ceil(8);
     let rem_after_block = bytes.len().saturating_sub(cur.position() as usize);
     if block_bytes > rem_after_block {

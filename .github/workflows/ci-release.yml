@@ -46,7 +46,7 @@ jobs:
             artifact: rmule-windows-x86
             archive: zip
             gui: true
-            run_tests: false
+            run_tests: true
           - name: Linux (x64 Desktop)
             os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
@@ -101,7 +101,7 @@ jobs:
 
       - name: Run headless daemon & core unit tests
         if: matrix.run_tests == true
-        run: cargo test --no-default-features --locked
+        run: cargo test --no-default-features --locked --target ${{ matrix.target }}
 
       - name: Build release rmuled & rmule-cli (headless, zero GUI deps)
         run: cargo build --release --locked --target ${{ matrix.target }} --bin rmuled --bin rmule-cli --no-default-features
