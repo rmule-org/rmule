@@ -1629,106 +1629,150 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                     snapshot: Box::new(st.snapshot()),
                 };
             }
-            let mut st = state_lock.lock().unwrap();
-            let mut added_files = 0usize;
-            let mut added_servers = 0usize;
-            for link in links {
-                match link {
-                    ed2k::Ed2kLink::File {
-                        name,
-                        size,
-                        hash,
-                        aich_hash,
-                        part_hashes,
-                        ..
-                    } => {
-                        if !st.downloads.iter().any(|d| d.file_hash == hash) {
-                            let id = st.alloc_id();
-                            let file_type = infer_file_type(&name);
-                            let gaps = if size > 0 {
-                                vec![GapRange {
-                                    start: 0,
-                                    end: size - 1,
-                                }]
-                            } else {
-                                Vec::new()
-                            };
-                            st.downloads.push(DownloadItem {
-                                id,
-                                file_name: name,
-                                part_file_name: Some(format!(
-                                    "{}.rmpart",
-                                    crate::rmule::model::encode_hex_upper(&hash)
-                                )),
-                                source_met_path: None,
-                                file_hash: hash,
-                                part_hashes,
-                                aich_hash,
-                                file_size: size,
-                                transferred: 0,
-                                completed_bytes: 0,
-                                gaps,
-                                status: DownloadStatus::Waiting,
-                                priority: Priority::Normal,
-                                category: 0,
-                                file_type,
-                                speed_bps: 0,
-                                sources_total: 0,
-                                sources_active: 0,
-                                active_peers: Vec::new(),
-                                last_seen_complete: None,
-                                added_timestamp: chrono::Utc::now().timestamp() as u32,
-                                raw_tags: Vec::new(),
-                                bitmap: Some(TransferBitmap::new(size)),
-                                is_native_rmdl: true,
-                            });
-                            added_files += 1;
+            let (added_files, added_servers, spawn_ids, disk_warn) = {
+                let mut st = state_lock.lock().unwrap();
+                let add_paused = st.config.add_downloads_paused;
+                let default_prio = if st.config.new_downloads_auto_priority {
+                    Priority::Auto
+                } else {
+                    Priority::Normal
+                };
+                let disk_warn = if !add_paused {
+                    check_all_download_volumes(&st.config).err()
+                } else {
+                    None
+                };
+                if let Some(ref w) = disk_warn {
+                    st.disk_space_warning = Some(w.clone());
+                    st.push_log(LogLevel::Error, "DiskGuard", w.clone());
+                }
+
+                let mut added_files = 0usize;
+                let mut added_servers = 0usize;
+                let mut spawn_ids = Vec::new();
+                for link in links {
+                    match link {
+                        ed2k::Ed2kLink::File {
+                            name,
+                            size,
+                            hash,
+                            aich_hash,
+                            part_hashes,
+                            ..
+                        } => {
+                            if !st.downloads.iter().any(|d| d.file_hash == hash) {
+                                let id = st.alloc_id();
+                                let file_type = infer_file_type(&name);
+                                let gaps = if size > 0 {
+                                    vec![GapRange {
+                                        start: 0,
+                                        end: size - 1,
+                                    }]
+                                } else {
+                                    Vec::new()
+                                };
+                                let should_start = !add_paused && disk_warn.is_none();
+                                st.downloads.push(DownloadItem {
+                                    id,
+                                    file_name: name,
+                                    part_file_name: Some(format!(
+                                        "{}.rmpart",
+                                        crate::rmule::model::encode_hex_upper(&hash)
+                                    )),
+                                    source_met_path: None,
+                                    file_hash: hash,
+                                    part_hashes,
+                                    aich_hash,
+                                    file_size: size,
+                                    transferred: 0,
+                                    completed_bytes: 0,
+                                    gaps,
+                                    status: if should_start {
+                                        DownloadStatus::Downloading
+                                    } else {
+                                        DownloadStatus::Paused
+                                    },
+                                    priority: default_prio,
+                                    category: 0,
+                                    file_type,
+                                    speed_bps: 0,
+                                    sources_total: 0,
+                                    sources_active: 0,
+                                    active_peers: Vec::new(),
+                                    last_seen_complete: None,
+                                    added_timestamp: chrono::Utc::now().timestamp() as u32,
+                                    raw_tags: Vec::new(),
+                                    bitmap: Some(TransferBitmap::new(size)),
+                                    is_native_rmdl: true,
+                                });
+                                if should_start {
+                                    spawn_ids.push(id);
+                                }
+                                added_files += 1;
+                            }
                         }
-                    }
-                    ed2k::Ed2kLink::Server { ip, port } => {
-                        if let Ok(ipv4) = ip.parse::<Ipv4Addr>()
-                            && !st.servers.iter().any(|s| s.ip == ipv4 && s.port == port)
-                        {
-                            let id = st.alloc_id();
-                            st.servers.push(ServerEntry {
-                                id,
-                                name: format!("Server {ipv4}:{port}"),
-                                description: "Added via ed2k:// link".to_string(),
-                                ip: ipv4,
-                                port,
-                                dyn_ip: None,
-                                users: 0,
-                                max_users: 0,
-                                low_id_users: 0,
-                                files: 0,
-                                soft_files: 0,
-                                hard_files: 0,
-                                ping_ms: None,
-                                fail_count: 0,
-                                priority: Priority::Normal,
-                                version: String::new(),
-                                is_static: false,
-                                connected: false,
-                                udp_flags: 0,
-                                aux_ports: None,
-                            });
-                            added_servers += 1;
+                        ed2k::Ed2kLink::Server { ip, port } => {
+                            if let Ok(ipv4) = ip.parse::<Ipv4Addr>()
+                                && !st.servers.iter().any(|s| s.ip == ipv4 && s.port == port)
+                            {
+                                let id = st.alloc_id();
+                                st.servers.push(ServerEntry {
+                                    id,
+                                    name: format!("Server {ipv4}:{port}"),
+                                    description: "Added via ed2k:// link".to_string(),
+                                    ip: ipv4,
+                                    port,
+                                    dyn_ip: None,
+                                    users: 0,
+                                    max_users: 0,
+                                    low_id_users: 0,
+                                    files: 0,
+                                    soft_files: 0,
+                                    hard_files: 0,
+                                    ping_ms: None,
+                                    fail_count: 0,
+                                    priority: Priority::Normal,
+                                    version: String::new(),
+                                    is_static: false,
+                                    connected: false,
+                                    udp_flags: 0,
+                                    aux_ports: None,
+                                });
+                                added_servers += 1;
+                            }
                         }
-                    }
-                    ed2k::Ed2kLink::ServerList { url } | ed2k::Ed2kLink::NodesList { url } => {
-                        if !st.server_urls.contains(&url) {
-                            st.server_urls.push(url);
+                        ed2k::Ed2kLink::ServerList { url } | ed2k::Ed2kLink::NodesList { url } => {
+                            if !st.server_urls.contains(&url) {
+                                st.server_urls.push(url);
+                            }
                         }
                     }
                 }
+                let msg = format!(
+                    "Added {added_files} download(s) and {added_servers} server(s) via rmuled."
+                );
+                st.push_log(LogLevel::Success, "eD2K", msg);
+                (added_files, added_servers, spawn_ids, disk_warn)
+            };
+
+            for id in spawn_ids {
+                spawn_download_worker(rt.clone(), id);
             }
-            let msg = format!(
-                "Added {added_files} download(s) and {added_servers} server(s) via rmuled."
-            );
-            st.push_log(LogLevel::Success, "eD2K", msg.clone());
+
+            let st = state_lock.lock().unwrap();
+            let (msg, is_err) = if let Some(w) = disk_warn {
+                (w, true)
+            } else {
+                (
+                    format!(
+                        "Added {added_files} download(s) and {added_servers} server(s) via rmuled."
+                    ),
+                    false,
+                )
+            };
             RpcResponse::State {
                 message: Some(msg),
-                is_error: false,
+                is_error: is_err,
                 snapshot: Box::new(st.snapshot()),
             }
         }
