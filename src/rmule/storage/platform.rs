@@ -235,6 +235,8 @@ impl InstanceLock {
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
+
+            const ERROR_SHARING_VIOLATION: i32 = 32;
             match fs::OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -244,10 +246,15 @@ impl InstanceLock {
                 .open(lock_path)
             {
                 Ok(file) => Ok(Self { _file: file }),
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(io::Error::new(
-                    io::ErrorKind::AddrInUse,
-                    format!("Another rmuled instance holds {}", lock_path.display()),
-                )),
+                Err(err)
+                    if err.kind() == io::ErrorKind::PermissionDenied
+                        || err.raw_os_error() == Some(ERROR_SHARING_VIOLATION) =>
+                {
+                    Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("Another rmuled instance holds {}", lock_path.display()),
+                    ))
+                }
                 Err(e) => Err(e),
             }
         }

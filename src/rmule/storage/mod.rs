@@ -8,6 +8,7 @@
 
 pub mod bitmap;
 pub mod crc32c;
+pub(crate) mod daemon_state;
 pub mod part_store;
 pub mod platform;
 pub mod rmdf;

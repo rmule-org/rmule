@@ -749,6 +749,8 @@ pub struct RMuleConfig {
 
     #[serde(default)]
     pub extra_sections: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(skip)]
+    pub download_categories: Vec<DownloadCategory>,
 }
 
 pub fn generate_default_nick() -> String {
@@ -837,6 +839,7 @@ impl Default for RMuleConfig {
             rmdf_coalesce_kb: default_rmdf_coalesce_kb(),
             upload_queue_size: default_upload_queue_size(),
             extra_sections: BTreeMap::new(),
+            download_categories: Vec::new(),
         }
     }
 }

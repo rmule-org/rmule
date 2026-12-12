@@ -1820,7 +1820,9 @@ impl RMuleApp {
 
     pub fn export_rmule_conf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_preferences_from_inputs(cx);
-        let content = rmule_config::format_rmule_toml(&self.config);
+        let mut config = self.config.clone();
+        config.download_categories = self.categories.clone();
+        let content = rmule_config::format_rmule_toml(&config);
         let dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let rx = cx.prompt_for_new_path(&dir, Some("rmule.toml"));
         cx.spawn_in(window, async move |this, cx| {
