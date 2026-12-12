@@ -415,6 +415,49 @@ impl DaemonServer {
         spawn_inbound_p2p_listener(self.runtime.clone());
         spawn_stats_sampler(self.runtime.clone());
 
+        // Auto-resume any loaded .rmdl downloads that were active prior to restart
+        let resume_ids: Vec<u64> = {
+            let mut st = self.runtime.state.lock().unwrap();
+            let candidates: Vec<u64> = st
+                .downloads
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        d.status,
+                        DownloadStatus::Downloading | DownloadStatus::Waiting
+                    ) && d.file_size > 0
+                })
+                .map(|d| d.id)
+                .collect();
+            if candidates.is_empty() {
+                Vec::new()
+            } else if let Err(warn_msg) = check_all_download_volumes(&st.config) {
+                st.disk_space_warning = Some(warn_msg.clone());
+                for dl in &mut st.downloads {
+                    if candidates.contains(&dl.id) {
+                        dl.status = DownloadStatus::Paused;
+                        dl.speed_bps = 0;
+                        dl.sources_active = 0;
+                    }
+                }
+                st.push_log(LogLevel::Error, "DiskGuard", warn_msg);
+                Vec::new()
+            } else {
+                st.push_log(
+                    LogLevel::Info,
+                    "RMDF",
+                    format!(
+                        "Auto-resuming {} active download(s) from previous session.",
+                        candidates.len()
+                    ),
+                );
+                candidates
+            }
+        };
+        for id in resume_ids {
+            spawn_download_worker(self.runtime.clone(), id);
+        }
+
         // Start authenticated remote TCP RPC listener if requested via CLI or rmule.conf
         let remote_cfg = self.remote_listen.clone().or_else(|| {
             let st = self.runtime.state.lock().ok()?;
