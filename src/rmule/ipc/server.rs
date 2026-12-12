@@ -601,16 +601,19 @@ impl DaemonServer {
         }
 
         while !self.runtime.shutdown.load(Ordering::Acquire) {
-            match listener.accept_nonblocking()? {
-                Some(stream) => {
+            match listener.accept_nonblocking() {
+                Ok(Some(stream)) => {
                     let rt = self.runtime.clone();
                     let token = expected_token.clone();
                     std::thread::spawn(move || {
                         let _ = handle_client(stream, rt, token);
                     });
                 }
-                None => {
+                Ok(None) => {
                     std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(50));
                 }
             }
         }
@@ -656,14 +659,38 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_REMOTE_RPC: usize = 32;
+const DEFAULT_INBOUND_P2P_CONNS: usize = 64;
+const MAX_INBOUND_P2P_CONNS_CAP: usize = 256;
 const MAX_AUTH_FAILURES_BEFORE_LOCKOUT: u32 = 5;
 const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
 
-struct ActiveConnGuard(Arc<AtomicUsize>);
+pub(crate) struct ActiveConnGuard(Arc<AtomicUsize>);
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub(crate) fn try_acquire_conn_slot(
+    counter: &Arc<AtomicUsize>,
+    limit: usize,
+) -> Option<ActiveConnGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur < limit {
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ActiveConnGuard(counter.clone())),
+            Err(observed) => cur = observed,
+        }
+    }
+    None
+}
+
+pub(crate) fn effective_inbound_p2p_limit(max_connections: u32) -> usize {
+    if max_connections == 0 {
+        DEFAULT_INBOUND_P2P_CONNS
+    } else {
+        (max_connections as usize).clamp(1, MAX_INBOUND_P2P_CONNS_CAP)
     }
 }
 
@@ -1324,13 +1351,25 @@ fn spawn_inbound_p2p_listener(rt: Arc<DaemonRuntime>) {
         );
     }
 
+    let active_conns = Arc::new(AtomicUsize::new(0));
+
     std::thread::spawn(move || {
         while !rt.shutdown.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, peer_addr)) => {
+                    let limit = rt
+                        .state
+                        .lock()
+                        .map(|s| effective_inbound_p2p_limit(s.config.max_connections))
+                        .unwrap_or(DEFAULT_INBOUND_P2P_CONNS);
+                    let Some(guard) = try_acquire_conn_slot(&active_conns, limit) else {
+                        drop(stream);
+                        continue;
+                    };
                     let rt_peer = rt.clone();
                     let peer_label = peer_addr.to_string();
                     std::thread::spawn(move || {
+                        let _guard = guard;
                         let (nick, port, user_hash, max_upload_kbps, shared_files) = {
                             let st = rt_peer.state.lock().unwrap();
                             (
@@ -1380,7 +1419,9 @@ fn spawn_inbound_p2p_listener(rt: Arc<DaemonRuntime>) {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(80));
                 }
-                Err(_) => break,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         }
     });
