@@ -687,6 +687,47 @@ const DEFAULT_INBOUND_P2P_CONNS: usize = 64;
 const MAX_INBOUND_P2P_CONNS_CAP: usize = 256;
 const MAX_AUTH_FAILURES_BEFORE_LOCKOUT: u32 = 5;
 const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
+pub(crate) const MAX_FOUND_SOURCE_HASHES: usize = 256;
+pub(crate) const MAX_SOURCES_PER_HASH: usize = 200;
+pub(crate) const MAX_SEARCH_SESSIONS: usize = 16;
+
+pub(crate) fn insert_bounded_sources(
+    map: &mut HashMap<[u8; 16], Vec<(Ipv4Addr, u16)>>,
+    file_hash: [u8; 16],
+    peers: &[(Ipv4Addr, u16)],
+) -> u32 {
+    if !map.contains_key(&file_hash) && map.len() >= MAX_FOUND_SOURCE_HASHES {
+        if let Some(evict_key) = map.keys().next().copied() {
+            map.remove(&evict_key);
+        }
+    }
+    let entry = map.entry(file_hash).or_default();
+    for &p in peers {
+        if entry.len() >= MAX_SOURCES_PER_HASH {
+            break;
+        }
+        if !entry.contains(&p) {
+            entry.push(p);
+        }
+    }
+    entry.len() as u32
+}
+
+pub(crate) fn prune_search_sessions(
+    searches: &mut Vec<SearchSession>,
+    max_sessions: usize,
+) -> Vec<u64> {
+    let mut evicted = Vec::new();
+    while searches.len() > max_sessions {
+        let idx = searches
+            .iter()
+            .position(|s| !s.in_progress)
+            .unwrap_or(0);
+        let removed = searches.remove(idx);
+        evicted.push(removed.id);
+    }
+    evicted
+}
 
 pub(crate) struct ActiveConnGuard(Arc<AtomicUsize>);
 
@@ -1055,13 +1096,7 @@ fn spawn_live_ed2k_session(
                                     low_id_sources,
                                 } => {
                                     let total_peers = if let Ok(mut map) = rt.found_sources.lock() {
-                                        let entry = map.entry(file_hash).or_default();
-                                        for p in peers {
-                                            if !entry.contains(&p) {
-                                                entry.push(p);
-                                            }
-                                        }
-                                        entry.len() as u32
+                                        insert_bounded_sources(&mut map, file_hash, &peers)
                                     } else {
                                         0
                                     };
@@ -2123,6 +2158,9 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
             if all_ok {
                 match store.finalize(&mut snap, &incoming_dir) {
                     Ok(final_path) => {
+                        if let Ok(mut map) = rt.found_sources.lock() {
+                            map.remove(&file_hash);
+                        }
                         if let Ok(mut st) = rt.state.lock() {
                             if let Some(dl) =
                                 st.downloads.iter_mut().find(|d| d.id == download_id)
@@ -2514,7 +2552,20 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                                 }
                             }
                         }
+                        let removed_hash = st
+                            .downloads
+                            .iter()
+                            .find(|d| d.id == id)
+                            .map(|d| d.file_hash);
                         st.downloads.retain(|d| d.id != id);
+                        if let Some(h) = removed_hash
+                            && let Ok(mut map) = rt.found_sources.lock()
+                        {
+                            map.remove(&h);
+                        }
+                        if let Ok(mut cancels) = rt.download_cancels.lock() {
+                            cancels.remove(&id);
+                        }
                         st.persist_state_best_effort();
                     }
                 }
@@ -3096,7 +3147,7 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                 };
             }
 
-            let search_id = {
+            let (search_id, evicted_ids) = {
                 let mut st = state_lock.lock().unwrap();
                 let sid = st.alloc_id();
                 st.searches.push(SearchSession {
@@ -3117,8 +3168,18 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                     status_text: format!("Starting {} search...", scope.label()),
                     results: Vec::new(),
                 });
-                sid
+                let evicted = prune_search_sessions(&mut st.searches, MAX_SEARCH_SESSIONS);
+                (sid, evicted)
             };
+            if !evicted_ids.is_empty()
+                && let Ok(mut cancels) = rt.search_cancels.lock()
+            {
+                for eid in evicted_ids {
+                    if let Some(flag) = cancels.remove(&eid) {
+                        flag.store(true, Ordering::Release);
+                    }
+                }
+            }
 
             match scope {
                 SearchScope::LocalLibrary => {

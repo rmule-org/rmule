@@ -706,3 +706,63 @@ fn test_rpc_get_state_if_changed_skips_unchanged_snapshot() {
     client.call(RpcRequest::Shutdown).expect("shutdown");
     let _ = handle.join();
 }
+
+#[test]
+fn test_bound_found_sources_and_prune_search_sessions() {
+    use crate::rmule::model::{SearchScope, SearchSession};
+    use std::collections::HashMap;
+    use std::net::Ipv4Addr;
+
+    // 1. found_sources caps both total hashes and peers per hash
+    let mut map: HashMap<[u8; 16], Vec<(Ipv4Addr, u16)>> = HashMap::new();
+    for i in 0..(super::server::MAX_FOUND_SOURCE_HASHES + 20) {
+        let mut h = [0u8; 16];
+        h[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+        super::server::insert_bounded_sources(&mut map, h, &[(Ipv4Addr::new(1, 2, 3, 4), 4662)]);
+    }
+    assert_eq!(map.len(), super::server::MAX_FOUND_SOURCE_HASHES);
+
+    let big_hash = [0xFFu8; 16];
+    let many_peers: Vec<(Ipv4Addr, u16)> = (0..(super::server::MAX_SOURCES_PER_HASH + 50))
+        .map(|i| (Ipv4Addr::new(10, 0, (i / 256) as u8, (i % 256) as u8), 4662))
+        .collect();
+    let count = super::server::insert_bounded_sources(&mut map, big_hash, &many_peers);
+    assert_eq!(count as usize, super::server::MAX_SOURCES_PER_HASH);
+
+    // 2. prune_search_sessions evicts oldest completed sessions first
+    let mut sessions = vec![
+        SearchSession {
+            id: 1,
+            query: "active".into(),
+            scope: SearchScope::GlobalServers,
+            file_type: "All".into(),
+            progress: 50,
+            in_progress: true,
+            status_text: String::new(),
+            results: Vec::new(),
+        },
+        SearchSession {
+            id: 2,
+            query: "done-old".into(),
+            scope: SearchScope::LocalLibrary,
+            file_type: "All".into(),
+            progress: 100,
+            in_progress: false,
+            status_text: String::new(),
+            results: Vec::new(),
+        },
+        SearchSession {
+            id: 3,
+            query: "done-new".into(),
+            scope: SearchScope::LocalLibrary,
+            file_type: "All".into(),
+            progress: 100,
+            in_progress: false,
+            status_text: String::new(),
+            results: Vec::new(),
+        },
+    ];
+    let evicted = super::server::prune_search_sessions(&mut sessions, 2);
+    assert_eq!(evicted, vec![2]);
+    assert_eq!(sessions.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 3]);
+}
