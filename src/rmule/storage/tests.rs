@@ -691,3 +691,26 @@ fn test_rmdl_rejects_oversized_geometry_before_alloc() {
     let err = decode_rmdl(&buf).expect_err("must reject malicious geometry without OOM");
     assert!(format!("{err}").contains("geometry"), "unexpected err: {err}");
 }
+
+#[test]
+fn test_rmdl_checks_directory_arithmetic_before_native_width_conversion() {
+    let mut bytes = [0u8; 92];
+    bytes[..8].copy_from_slice(b"RMDL\x01\x02\r\n");
+    bytes[8..10].copy_from_slice(&0x0102u16.to_le_bytes());
+    bytes[64..66].copy_from_slice(&0xFFFFu16.to_le_bytes());
+    let update_checksums = |bytes: &mut [u8]| {
+        let header_crc = crc32c(&bytes[..60]);
+        bytes[60..64].copy_from_slice(&header_crc.to_le_bytes());
+        let footer_crc = crc32c(&bytes[..88]);
+        bytes[88..].copy_from_slice(&footer_crc.to_le_bytes());
+    };
+
+    bytes[56..60].copy_from_slice(&(1u32 << 29).to_le_bytes());
+    update_checksums(&mut bytes);
+    assert!(matches!(decode_rmdl(&bytes), Err(RmdfError::Corrupted(msg)) if msg.contains("directory")));
+
+    bytes[56..60].copy_from_slice(&1u32.to_le_bytes());
+    bytes[72..80].copy_from_slice(&((1u64 << 32) + 88).to_le_bytes());
+    update_checksums(&mut bytes);
+    assert!(matches!(decode_rmdl(&bytes), Err(RmdfError::Corrupted(msg)) if msg.contains("out of bounds")));
+}
