@@ -516,6 +516,7 @@ pub struct DaemonRuntime {
     pub active_local_search_id: Arc<AtomicU64>,
     pub search_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub download_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
+    pub download_locks: Arc<Mutex<HashMap<u64, Arc<Mutex<()>>>>>,
     pub found_sources: Arc<Mutex<HashMap<[u8; 16], Vec<(Ipv4Addr, u16)>>>>,
     pub upload_ctrl: Arc<network::UploadController>,
     pub server_connect_lock: Mutex<()>,
@@ -540,6 +541,7 @@ impl DaemonServer {
                 active_local_search_id: Arc::new(AtomicU64::new(0)),
                 search_cancels: Arc::new(Mutex::new(HashMap::new())),
                 download_cancels: Arc::new(Mutex::new(HashMap::new())),
+                download_locks: Arc::new(Mutex::new(HashMap::new())),
                 found_sources: Arc::new(Mutex::new(HashMap::new())),
                 upload_ctrl: Arc::new(network::UploadController::new(
                     network::DEFAULT_UPLOAD_SLOTS,
@@ -1703,15 +1705,29 @@ fn sleep_interruptible(dur: Duration, cancel: &AtomicBool, shutdown: &AtomicBool
     !cancel.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire)
 }
 
+fn get_download_worker_lock(rt: &DaemonRuntime, download_id: u64) -> Arc<Mutex<()>> {
+    let mut locks = rt.download_locks.lock().unwrap();
+    locks
+        .entry(download_id)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
 fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
     let cancel = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = rt.download_cancels.lock() {
-        if let Some(prev) = map.insert(download_id, cancel.clone()) {
-            prev.store(true, Ordering::Release);
-        }
+    if let Ok(mut map) = rt.download_cancels.lock()
+        && let Some(prev) = map.insert(download_id, cancel.clone())
+    {
+        prev.store(true, Ordering::Release);
     }
+    let task_lock = get_download_worker_lock(&rt, download_id);
 
     std::thread::spawn(move || {
+        // Serialize workers per download_id so an old worker fully exits before a new one opens PartStore
+        let _worker_guard = task_lock.lock().unwrap();
+        if cancel.load(Ordering::Acquire) || rt.shutdown.load(Ordering::Acquire) {
+            return;
+        }
         let (
             mut snap,
             temp_dir,
@@ -2245,17 +2261,26 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                     format!("MD4 verification failed for {file_name}; corrupt chunk reset."),
                 );
             }
-        } else if let Ok(mut st) = rt.state.lock()
-            && let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id)
-            && dl.status == DownloadStatus::Downloading
-        {
-            dl.status = if cancel.load(Ordering::Acquire) {
-                DownloadStatus::Paused
-            } else {
-                DownloadStatus::Waiting
-            };
-            dl.speed_bps = 0;
-            dl.sources_active = 0;
+        } else {
+            let is_still_current = rt
+                .download_cancels
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&download_id).map(|cur| Arc::ptr_eq(cur, &cancel)))
+                .unwrap_or(false);
+            if is_still_current
+                && let Ok(mut st) = rt.state.lock()
+                && let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id)
+                && dl.status == DownloadStatus::Downloading
+            {
+                dl.status = if cancel.load(Ordering::Acquire) {
+                    DownloadStatus::Paused
+                } else {
+                    DownloadStatus::Waiting
+                };
+                dl.speed_bps = 0;
+                dl.sources_active = 0;
+            }
         }
     });
 }
@@ -2499,6 +2524,8 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
         }
         RpcRequest::DownloadAction { id, action } => {
             let mut should_spawn = false;
+            let mut deferred_delete: Option<(PathBuf, String, Option<PathBuf>, Arc<Mutex<()>>)> =
+                None;
             {
                 let mut st = state_lock.lock().unwrap();
                 match action {
@@ -2557,17 +2584,10 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                                 if !st.cancelled_hashes.contains(&h) {
                                     st.cancelled_hashes.push(h);
                                 }
-                                // Delete .rmdl, .rmdl.tmp, and .rmpart from TempDir so cancelled tasks never resurrect on restart
                                 let temp_dir = PathBuf::from(&st.config.temp_dir);
                                 let hex = encode_hex_upper(&h);
-                                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmdl")));
-                                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmdl.tmp")));
-                                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmpart")));
-                                if let Some(p) = met_path
-                                    && p.extension().and_then(|e| e.to_str()) == Some("rmdl")
-                                {
-                                    let _ = fs::remove_file(p);
-                                }
+                                let task_lock = get_download_worker_lock(rt, id);
+                                deferred_delete = Some((temp_dir, hex, met_path, task_lock));
                             }
                         }
                         let removed_hash = st
@@ -2586,6 +2606,22 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                         }
                         st.persist_state_best_effort();
                     }
+                }
+            }
+            if let Some((temp_dir, hex, met_path, task_lock)) = deferred_delete {
+                // Wait for any active download worker for this task to exit before deleting files
+                // so a final flush can never resurrect the deleted .rmdl / .rmpart.
+                let _guard = task_lock.lock().unwrap();
+                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmdl")));
+                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmdl.tmp")));
+                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmpart")));
+                if let Some(p) = met_path
+                    && p.extension().and_then(|e| e.to_str()) == Some("rmdl")
+                {
+                    let _ = fs::remove_file(p);
+                }
+                if let Ok(mut locks) = rt.download_locks.lock() {
+                    locks.remove(&id);
                 }
             }
             if should_spawn {
