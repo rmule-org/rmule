@@ -495,3 +495,56 @@ fn test_sha1_nist_vectors_and_aich_root_verification() {
     snap.aich_hash = Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string());
     assert_eq!(store.verify_aich_root(&snap).expect("verify mismatch"), Some(false));
 }
+
+#[test]
+fn test_concurrent_save_rmdl_atomic_uses_unique_tmp_and_cleans_stale() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dest = tmp.path().join("ABCDEF0123456789ABCDEF0123456789.rmdl");
+    let stale_pid_tmp = tmp
+        .path()
+        .join("ABCDEF0123456789ABCDEF0123456789.rmdl.99999.42.tmp");
+    std::fs::write(&stale_pid_tmp, b"partial-write").expect("write stale tmp");
+
+    let snap = RmdlSnapshot {
+        flags: 0,
+        status: DownloadStatus::Downloading,
+        priority: Priority::Normal,
+        category: 0,
+        file_size: 4096,
+        ed2k_md4: [0xAB; 16],
+        created_at: 1000,
+        updated_at: 1000,
+        last_seen_complete: 0,
+        transferred_bytes: 1024,
+        file_name: "concurrent.bin".to_string(),
+        target_dir: tmp.path().display().to_string(),
+        file_type: "Any".to_string(),
+        part_file_alias: None,
+        aich_hash: None,
+        blake3_root: None,
+        ed2k_part_hashes: Vec::new(),
+        blake3_chunk_hashes: Vec::new(),
+        bitmap: TransferBitmap::new(4096),
+        cached_peers: Vec::new(),
+        raw_tags: Vec::new(),
+    };
+
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let p = dest.clone();
+        let s = snap.clone();
+        handles.push(std::thread::spawn(move || {
+            for _ in 0..8 {
+                save_rmdl_atomic(&p, &s).expect("concurrent atomic save");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let (loaded, warnings) = load_rmdl_directory(tmp.path());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(loaded.len(), 1);
+    assert!(!stale_pid_tmp.exists(), "stale .rmdl.<pid>.<seq>.tmp must be cleaned");
+}

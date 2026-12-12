@@ -14,7 +14,10 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+
+static RMDL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const RMDL_MAGIC: &[u8; 8] = b"RMDL\x01\x02\r\n";
 pub const RMDL_VERSION: u16 = 0x0102;
@@ -431,7 +434,13 @@ pub fn save_rmdl_atomic(path: &Path, snap: &RmdlSnapshot) -> RmdfResult<()> {
     }
 
     let bytes = encode_rmdl(snap)?;
-    let tmp_path = PathBuf::from(format!("{}.tmp", path.display()));
+    let seq = RMDL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = PathBuf::from(format!(
+        "{}.{}.{}.tmp",
+        path.display(),
+        std::process::id(),
+        seq
+    ));
     {
         let mut file = File::create(&tmp_path)?;
         file.write_all(&bytes)?;
@@ -466,7 +475,9 @@ pub fn load_rmdl_directory(dir: &Path) -> (Vec<(PathBuf, RmdlSnapshot)>, Vec<Str
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if name.ends_with(".rmdl.tmp") {
+        if name.ends_with(".rmdl.tmp")
+            || (name.contains(".rmdl.") && name.ends_with(".tmp"))
+        {
             let _ = fs::remove_file(&path);
             continue;
         }

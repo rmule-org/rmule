@@ -361,6 +361,11 @@ impl DaemonState {
         for dl in &mut self.downloads {
             let snap = RmdlSnapshot::from_download_item(dl, !dl.is_native_rmdl);
             let dest = temp_dir.join(snap.rmdl_file_name());
+            if let Ok(existing) = crate::rmule::storage::rmdf::load_rmdl(&dest)
+                && existing.bitmap.completed_bytes() > snap.bitmap.completed_bytes()
+            {
+                continue;
+            }
             match save_rmdl_atomic(&dest, &snap) {
                 Ok(()) => {
                     dl.is_native_rmdl = true;
