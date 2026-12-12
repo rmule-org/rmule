@@ -495,6 +495,21 @@ impl IpFilterRule {
     }
 }
 
+/// Returns true if `ip` matches any IPFilter rule with `rule.level < filter_level`
+/// (standard eMule / aMule `ipfilter.dat` semantics: default `FilterLevel=127` blocks levels 0..126).
+pub fn is_ip_blocked(rules: &[IpFilterRule], ip: Ipv4Addr, filter_level: u32) -> bool {
+    let v = u32::from(ip);
+    rules
+        .iter()
+        .any(|r| r.level < filter_level && v >= u32::from(r.start_ip) && v <= u32::from(r.end_ip))
+}
+
+/// Sorts and deduplicates IPFilter rules by `(start_ip, end_ip, level)`.
+pub fn dedup_ip_filter_rules(rules: &mut Vec<IpFilterRule>) {
+    rules.sort_by_key(|r| (u32::from(r.start_ip), u32::from(r.end_ip), r.level));
+    rules.dedup_by(|a, b| a.start_ip == b.start_ip && a.end_ip == b.end_ip && a.level == b.level);
+}
+
 /// Peer credit record imported from aMule `clients.met`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientCredit {
