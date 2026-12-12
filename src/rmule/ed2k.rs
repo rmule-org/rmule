@@ -349,3 +349,83 @@ pub fn compute_ed2k_hash_file(path: &Path) -> io::Result<([u8; 16], Vec<[u8; 16]
     let file = File::open(path)?;
     compute_ed2k_hash_reader(file)
 }
+
+/// Verifies that a peer-supplied or loaded eD2K part hashset matches `expected_root`
+/// for a file of `file_size` bytes.
+///
+/// Handles both standard multi-chunk files (`chunk_count` hashes) and exact multiples of
+/// `ED2K_CHUNK_SIZE` (which include a trailing `MD4("")` hash in the root computation).
+pub fn verify_ed2k_hashset(
+    file_size: u64,
+    expected_root: &[u8; 16],
+    part_hashes: &[[u8; 16]],
+) -> bool {
+    if file_size == 0 {
+        return *expected_root == md4_digest(&[]);
+    }
+    if file_size < ED2K_CHUNK_SIZE {
+        return part_hashes.is_empty() || (part_hashes.len() == 1 && part_hashes[0] == *expected_root);
+    }
+    let chunk_count = file_size.div_ceil(ED2K_CHUNK_SIZE) as usize;
+    let exact_multiple = file_size.is_multiple_of(ED2K_CHUNK_SIZE);
+
+    let mut root_hasher = Md4::new();
+    if exact_multiple {
+        if part_hashes.len() == chunk_count + 1 {
+            if part_hashes[chunk_count] != md4_digest(&[]) {
+                return false;
+            }
+            for ph in part_hashes {
+                root_hasher.update(ph);
+            }
+        } else if part_hashes.len() == chunk_count {
+            for ph in part_hashes {
+                root_hasher.update(ph);
+            }
+            root_hasher.update(&md4_digest(&[]));
+        } else {
+            return false;
+        }
+    } else {
+        if part_hashes.len() != chunk_count {
+            return false;
+        }
+        for ph in part_hashes {
+            root_hasher.update(ph);
+        }
+    }
+    root_hasher.finalize() == *expected_root
+}
+
+#[cfg(test)]
+mod hashset_tests {
+    use super::*;
+
+    #[test]
+    fn test_verify_ed2k_hashset_accepts_valid_and_rejects_forged_or_short() {
+        // 2-chunk file (9,728,000 + 100 bytes)
+        let data = vec![0x42u8; ED2K_CHUNK_SIZE as usize + 100];
+        let (root, parts, size) =
+            compute_ed2k_hash_reader(std::io::Cursor::new(&data)).expect("hash");
+        assert_eq!(parts.len(), 2);
+        assert!(verify_ed2k_hashset(size, &root, &parts));
+
+        // Empty or truncated hashset must be rejected
+        assert!(!verify_ed2k_hashset(size, &root, &[]));
+        assert!(!verify_ed2k_hashset(size, &root, &parts[..1]));
+
+        // Forged part hash must be rejected
+        let mut forged = parts.clone();
+        forged[0][0] ^= 0xFF;
+        assert!(!verify_ed2k_hashset(size, &root, &forged));
+
+        // Exact 9,728,000-byte file accepts both [h0, MD4("")] and [h0]
+        let exact = vec![0x77u8; ED2K_CHUNK_SIZE as usize];
+        let (exact_root, exact_parts, exact_size) =
+            compute_ed2k_hash_reader(std::io::Cursor::new(&exact)).expect("exact hash");
+        assert_eq!(exact_parts.len(), 2);
+        assert!(verify_ed2k_hashset(exact_size, &exact_root, &exact_parts));
+        assert!(verify_ed2k_hashset(exact_size, &exact_root, &exact_parts[..1]));
+        assert!(!verify_ed2k_hashset(exact_size, &exact_root, &[]));
+    }
+}
