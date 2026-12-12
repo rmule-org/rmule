@@ -194,6 +194,66 @@ pub fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_replace(&tmp, dest)
 }
 
+/// Exclusive OS-level process lock held for the lifetime of the guard.
+/// Prevents two `rmuled` instances from concurrently clobbering the same IPC endpoint and `.rmdl`/`.rmpart` files.
+pub struct InstanceLock {
+    _file: File,
+}
+
+impl InstanceLock {
+    pub fn try_acquire(lock_path: &Path) -> io::Result<Self> {
+        if let Some(parent) = lock_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(lock_path)?;
+            // SAFETY: `file.as_raw_fd()` is a valid open file descriptor for the duration of this call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        format!("Another rmuled instance holds {}", lock_path.display()),
+                    ));
+                }
+                return Err(err);
+            }
+            Ok(Self { _file: file })
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            match fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(lock_path)
+            {
+                Ok(file) => Ok(Self { _file: file }),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("Another rmuled instance holds {}", lock_path.display()),
+                )),
+                Err(e) => Err(e),
+            }
+        }
+    }
+}
+
 /// Returns true if an `io::Error` indicates a cross-volume / cross-device rename error
 /// (`EXDEV` on Unix, `ERROR_NOT_SAME_DEVICE` on Windows).
 pub fn is_cross_device_error(err: &io::Error) -> bool {
