@@ -15,7 +15,7 @@ pub fn parse_rmule_toml(text: &str) -> Result<RMuleConfig, toml::de::Error> {
 
 /// Serializes `RMuleConfig` into human-readable native TOML (`rmule.toml`).
 pub fn format_rmule_toml(cfg: &RMuleConfig) -> String {
-    toml::to_string_pretty(cfg).unwrap_or_else(|_| format_rmule_conf(cfg))
+    toml::to_string_pretty(cfg).unwrap_or_default()
 }
 
 /// Persists `rmule.toml` atomically with owner-only (`0600` on Unix) permissions.
@@ -24,22 +24,13 @@ pub fn save_rmule_toml_atomic(path: &Path, cfg: &RMuleConfig) -> std::io::Result
     crate::rmule::storage::platform::write_private_file_atomic(path, text.as_bytes())
 }
 
-/// Loads `rmule.toml` from `config_dir` (auto-migrating legacy `rmule.conf` INI if present).
+/// Loads `rmule.toml` from `config_dir`.
 pub fn load_rmule_config(config_dir: &Path) -> (RMuleConfig, Option<PathBuf>) {
     let toml_path = config_dir.join("rmule.toml");
     if toml_path.is_file()
         && let Ok(text) = std::fs::read_to_string(&toml_path)
         && let Ok(cfg) = parse_rmule_toml(&text)
     {
-        return (cfg, Some(toml_path));
-    }
-
-    let legacy_ini = config_dir.join("rmule.conf");
-    if legacy_ini.is_file()
-        && let Ok(text) = std::fs::read_to_string(&legacy_ini)
-    {
-        let cfg = parse_ini_conf(&text);
-        let _ = save_rmule_toml_atomic(&toml_path, &cfg);
         return (cfg, Some(toml_path));
     }
 
@@ -449,5 +440,12 @@ mod atomic_config_tests {
         assert_eq!(loaded_path.as_deref(), Some(path.as_path()));
         assert_eq!(loaded.ec_password, "super-secret-ec-pass");
         assert_eq!(loaded.proxy_password, "proxy-secret");
+
+        // Partial rmule.toml (missing most fields) must preserve set fields via #[serde(default)]
+        let partial = parse_rmule_toml("nick = \"PartialUser\"\ntcp_port = 5555\n")
+            .expect("partial rmule.toml must parse with defaults");
+        assert_eq!(partial.nick, "PartialUser");
+        assert_eq!(partial.tcp_port, 5555);
+        assert_eq!(partial.udp_port, RMuleConfig::default().udp_port);
     }
 }
