@@ -1,4 +1,4 @@
-//! Parser for aMule `staticservers.dat` (`ip:port,priority,Server Name`).
+//! Parser for aMule/eMule `staticservers.dat` (`ip:port,priority,Server Name`).
 
 use crate::rmule::model::{Priority, ServerEntry};
 use std::net::Ipv4Addr;

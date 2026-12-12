@@ -458,7 +458,7 @@ impl RMuleApp {
                                 .p_8()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("No eD2K servers loaded in rMule. Add a server above or import server.met from Import (aMule)."),
+                                .child("No eD2K servers loaded in rMule. Add a server above or import server.met from Import (aMule/eMule)."),
                         )
                     })
                     .children(servers.into_iter().map(|srv| {
@@ -707,7 +707,7 @@ impl RMuleApp {
                                 .p_8()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("No Kademlia nodes loaded. Import nodes.dat via Import (aMule)."),
+                                .child("No Kademlia nodes loaded. Import nodes.dat via Import (aMule/eMule)."),
                         )
                     })
                     .children(nodes.into_iter().enumerate().map(|(i, n)| {
@@ -785,7 +785,7 @@ impl RMuleApp {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("No imported aMule identity yet. Import preferences.dat + cryptkey.dat to preserve your eD2K UserHash & Secure Ident credits."),
+                                .child("No imported aMule/eMule identity yet. Import preferences.dat + cryptkey.dat to preserve your eD2K UserHash & Secure Ident credits."),
                         ),
                     }),
             )
@@ -818,7 +818,7 @@ impl RMuleApp {
                                 .p_8()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("No peer credits loaded. Import clients.met from your aMule directory."),
+                                .child("No peer credits loaded. Import clients.met from your aMule/eMule directory."),
                         )
                     })
                     .children(credits.into_iter().take(500).enumerate().map(|(i, c)| {
@@ -942,7 +942,7 @@ impl RMuleApp {
                                 .p_8()
                                 .text_sm()
                                 .text_color(theme.muted_foreground)
-                                .child("No IPFilter rules loaded. Import ipfilter.dat via Import (aMule)."),
+                                .child("No IPFilter rules loaded. Import ipfilter.dat via Import (aMule/eMule)."),
                         )
                     })
                     .children(rules.into_iter().take(500).enumerate().map(|(i, r)| {

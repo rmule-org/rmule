@@ -1,4 +1,4 @@
-use crate::rmule::amule::tag::{
+use crate::rmule::emule::tag::{
     MetError, MetResult, MetTag, read_tag, read_u8, read_u16_le, read_u32_le, write_tag,
 };
 use crate::rmule::model::{Priority, ServerEntry};

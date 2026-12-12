@@ -67,7 +67,8 @@ pub enum RpcRequest {
     GetState,
     GetStateIfChanged { since_rev: u64 },
     ImportPath { path: String },
-    GenerateDemoAmule,
+    #[serde(rename = "generate_demo_amule")]
+    GenerateDemoEmule,
     AddEd2kLinks { text: String },
     DownloadAction { id: u64, action: DownloadAction },
     ClearCompletedDownloads,

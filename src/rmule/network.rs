@@ -660,25 +660,25 @@ pub fn build_ed2k_login_packet(
     payload.extend_from_slice(&tcp_port.to_le_bytes());
     payload.extend_from_slice(&5u32.to_le_bytes());
 
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut payload,
-        &crate::rmule::amule::tag::MetTag::id_string(0x01, nick),
+        &crate::rmule::emule::tag::MetTag::id_string(0x01, nick),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut payload,
-        &crate::rmule::amule::tag::MetTag::id_u32(0x11, 0x3C),
+        &crate::rmule::emule::tag::MetTag::id_u32(0x11, 0x3C),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut payload,
-        &crate::rmule::amule::tag::MetTag::id_u32(0x0F, u32::from(tcp_port)),
+        &crate::rmule::emule::tag::MetTag::id_u32(0x0F, u32::from(tcp_port)),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut payload,
-        &crate::rmule::amule::tag::MetTag::id_u32(0x20, RMULE_SERVER_TCP_FLAGS),
+        &crate::rmule::emule::tag::MetTag::id_u32(0x20, RMULE_SERVER_TCP_FLAGS),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut payload,
-        &crate::rmule::amule::tag::MetTag::id_u32(0xFB, CT_EMULE_VERSION_AMULE_233),
+        &crate::rmule::emule::tag::MetTag::id_u32(0xFB, CT_EMULE_VERSION_AMULE_233),
     );
 
     let mut frame = Vec::with_capacity(5 + payload.len());
@@ -1447,25 +1447,25 @@ fn build_peer_hello(nick: &str, client_port: u16, user_hash_override: Option<[u8
     body.extend_from_slice(&client_port.to_le_bytes());
     body.extend_from_slice(&5u32.to_le_bytes()); // 5 tags (includes LargeFiles >4 GiB; no compression)
 
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut body,
-        &crate::rmule::amule::tag::MetTag::id_string(0x01, nick),
+        &crate::rmule::emule::tag::MetTag::id_string(0x01, nick),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut body,
-        &crate::rmule::amule::tag::MetTag::id_u32(0x11, 0x3C),
+        &crate::rmule::emule::tag::MetTag::id_u32(0x11, 0x3C),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut body,
-        &crate::rmule::amule::tag::MetTag::id_u32(0x0F, u32::from(client_port)),
+        &crate::rmule::emule::tag::MetTag::id_u32(0x0F, u32::from(client_port)),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut body,
-        &crate::rmule::amule::tag::MetTag::id_u32(0xFB, CT_EMULE_VERSION_AMULE_233),
+        &crate::rmule::emule::tag::MetTag::id_u32(0xFB, CT_EMULE_VERSION_AMULE_233),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut body,
-        &crate::rmule::amule::tag::MetTag::id_u32(0xFE, CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT),
+        &crate::rmule::emule::tag::MetTag::id_u32(0xFE, CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT),
     );
     // Server IP (0) + Server Port (0)
     body.extend_from_slice(&0u32.to_le_bytes());
@@ -2238,22 +2238,22 @@ pub fn build_offer_files_packet(files: &[SharedFile], client_port: u16) -> Vec<u
         body.extend_from_slice(&client_port.to_le_bytes());
         let tag_count = if f.file_size > u32::MAX as u64 { 4u32 } else { 3u32 };
         body.extend_from_slice(&tag_count.to_le_bytes());
-        let _ = crate::rmule::amule::tag::write_tag(
+        let _ = crate::rmule::emule::tag::write_tag(
             &mut body,
-            &crate::rmule::amule::tag::MetTag::id_string(0x01, &f.file_name),
+            &crate::rmule::emule::tag::MetTag::id_string(0x01, &f.file_name),
         );
-        let _ = crate::rmule::amule::tag::write_tag(
+        let _ = crate::rmule::emule::tag::write_tag(
             &mut body,
-            &crate::rmule::amule::tag::MetTag::id_u32(0x02, (f.file_size & 0xFFFF_FFFF) as u32),
+            &crate::rmule::emule::tag::MetTag::id_u32(0x02, (f.file_size & 0xFFFF_FFFF) as u32),
         );
-        let _ = crate::rmule::amule::tag::write_tag(
+        let _ = crate::rmule::emule::tag::write_tag(
             &mut body,
-            &crate::rmule::amule::tag::MetTag::id_string(0x03, &f.file_type),
+            &crate::rmule::emule::tag::MetTag::id_string(0x03, &f.file_type),
         );
         if f.file_size > u32::MAX as u64 {
-            let _ = crate::rmule::amule::tag::write_tag(
+            let _ = crate::rmule::emule::tag::write_tag(
                 &mut body,
-                &crate::rmule::amule::tag::MetTag::id_u32(0x3A, (f.file_size >> 32) as u32),
+                &crate::rmule::emule::tag::MetTag::id_u32(0x3A, (f.file_size >> 32) as u32),
             );
         }
     }
@@ -2276,25 +2276,25 @@ pub fn build_peer_hello_answer(
     body.extend_from_slice(&0u32.to_le_bytes());
     body.extend_from_slice(&client_port.to_le_bytes());
     body.extend_from_slice(&5u32.to_le_bytes());
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut body,
-        &crate::rmule::amule::tag::MetTag::id_string(0x01, nick),
+        &crate::rmule::emule::tag::MetTag::id_string(0x01, nick),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut body,
-        &crate::rmule::amule::tag::MetTag::id_u32(0x11, 0x3C),
+        &crate::rmule::emule::tag::MetTag::id_u32(0x11, 0x3C),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut body,
-        &crate::rmule::amule::tag::MetTag::id_u32(0x0F, u32::from(client_port)),
+        &crate::rmule::emule::tag::MetTag::id_u32(0x0F, u32::from(client_port)),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut body,
-        &crate::rmule::amule::tag::MetTag::id_u32(0xFB, CT_EMULE_VERSION_AMULE_233),
+        &crate::rmule::emule::tag::MetTag::id_u32(0xFB, CT_EMULE_VERSION_AMULE_233),
     );
-    let _ = crate::rmule::amule::tag::write_tag(
+    let _ = crate::rmule::emule::tag::write_tag(
         &mut body,
-        &crate::rmule::amule::tag::MetTag::id_u32(0xFE, CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT),
+        &crate::rmule::emule::tag::MetTag::id_u32(0xFE, CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT),
     );
     body.extend_from_slice(&0u32.to_le_bytes());
     body.extend_from_slice(&0u16.to_le_bytes());

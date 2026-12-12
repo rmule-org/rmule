@@ -1,8 +1,8 @@
-//! Parser & writer for aMule client identity files:
+//! Parser & writer for aMule/eMule client identity files:
 //! - `preferences.dat` (1-byte version 0x0E + 16-byte permanent eD2K UserHash)
 //! - `cryptkey.dat` (RSA-384 private key used for Secure User Identification / credit verification)
 
-use crate::rmule::amule::tag::{MetError, MetResult, read_hash16, read_u8};
+use crate::rmule::emule::tag::{MetError, MetResult, read_hash16, read_u8};
 use crate::rmule::ed2k::md4_digest;
 use crate::rmule::model::{ClientIdentity, encode_hex_upper};
 use std::io::{Cursor, Write};

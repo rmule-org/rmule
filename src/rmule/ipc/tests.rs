@@ -5,6 +5,19 @@ use crate::rmule::model::DownloadStatus;
 use std::time::{Duration, Instant};
 
 #[test]
+fn test_generate_demo_emule_preserves_rpc_command() {
+    let wire = serde_json::json!({ "cmd": "generate_demo_amule" });
+    assert_eq!(
+        serde_json::to_value(RpcRequest::GenerateDemoEmule).unwrap(),
+        wire
+    );
+    assert!(matches!(
+        serde_json::from_value::<RpcRequest>(wire).unwrap(),
+        RpcRequest::GenerateDemoEmule
+    ));
+}
+
+#[test]
 fn test_daemon_ipc_full_lifecycle_and_reconnect_persistence() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let endpoint = tmp.path().join("test_rmuled.sock");
@@ -42,9 +55,9 @@ fn test_daemon_ipc_full_lifecycle_and_reconnect_persistence() {
         }
     }
 
-    // 1. Generate & import demo aMule profile via IPC
+    // 1. Generate & import demo aMule/eMule profile via IPC
     let resp = client
-        .call(RpcRequest::GenerateDemoAmule)
+        .call(RpcRequest::GenerateDemoEmule)
         .expect("generate demo");
     let first_dl_id = match resp {
         RpcResponse::State { snapshot, is_error, .. } => {

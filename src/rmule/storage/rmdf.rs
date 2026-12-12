@@ -28,7 +28,7 @@ pub const SECTION_ENTRY_SIZE: usize = 24;
 pub const FLAG_PREALLOC: u16 = 1 << 0;
 pub const FLAG_HAS_AICH: u16 = 1 << 1;
 pub const FLAG_HAS_BLAKE3: u16 = 1 << 2;
-pub const FLAG_FROM_AMULE: u16 = 1 << 3;
+pub const FLAG_FROM_EMULE: u16 = 1 << 3;
 
 // Section types
 pub const SEC_STATIC_META: u16 = 0x0001;
@@ -103,19 +103,19 @@ impl RmdlSnapshot {
         format!("{}.rmpart", encode_hex_upper(&self.ed2k_md4))
     }
 
-    /// Converts an in-memory `DownloadItem` (e.g. imported from aMule `.part.met`) into RMDF v1.2.
-    pub fn from_download_item(item: &DownloadItem, from_amule: bool) -> Self {
+    /// Converts an in-memory `DownloadItem` (e.g. imported from aMule/eMule `.part.met`) into RMDF v1.2.
+    pub fn from_download_item(item: &DownloadItem, from_emule: bool) -> Self {
         let mut flags = 0u16;
         if item.aich_hash.is_some() {
             flags |= FLAG_HAS_AICH;
         }
-        if from_amule {
-            flags |= FLAG_FROM_AMULE;
+        if from_emule {
+            flags |= FLAG_FROM_EMULE;
         }
         let bitmap = item
             .bitmap
             .clone()
-            .unwrap_or_else(|| TransferBitmap::from_amule_gaps(item.file_size, &item.gaps));
+            .unwrap_or_else(|| TransferBitmap::from_emule_gaps(item.file_size, &item.gaps));
         let now = chrono::Utc::now().timestamp().max(0) as u32;
         Self {
             flags,
@@ -148,7 +148,7 @@ impl RmdlSnapshot {
 
     /// Converts this RMDF v1.2 snapshot into a UI-ready `DownloadItem`.
     pub fn to_download_item(&self, id: u64, rmdl_path: Option<PathBuf>) -> DownloadItem {
-        let gaps = self.bitmap.to_amule_gaps();
+        let gaps = self.bitmap.to_emule_gaps();
         let completed_bytes = self.bitmap.completed_bytes();
         DownloadItem {
             id,

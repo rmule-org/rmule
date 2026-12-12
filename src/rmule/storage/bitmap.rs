@@ -1,5 +1,5 @@
 //! Hierarchical two-level bitmap (9.28 MiB Chunk 2-bit + 180 KiB Block 1-bit)
-//! plus lossless `ResidualSpans` for non-aligned aMule `.part.met` gap interoperability.
+//! plus lossless `ResidualSpans` for non-aligned aMule/eMule `.part.met` gap interoperability.
 
 use crate::rmule::model::{ED2K_CHUNK_SIZE, GapRange};
 use serde::{Deserialize, Serialize};
@@ -54,7 +54,7 @@ pub struct TransferBitmap {
     /// 1 bit per 180 KiB block (`ceil(block_count / 8)` bytes).
     pub block_bits: Vec<u8>,
     /// Sorted, non-overlapping sub-block downloaded spans (empty during aligned rMule downloads;
-    /// used for 100% byte-lossless import of arbitrary aMule `.part.met` gap offsets).
+    /// used for 100% byte-lossless import of arbitrary aMule/eMule `.part.met` gap offsets).
     pub residual_spans: Vec<ByteSpan>,
 }
 
@@ -260,10 +260,10 @@ impl TransferBitmap {
         total
     }
 
-    /// Losslessly builds a `TransferBitmap` from an aMule `.part.met` gap list.
+    /// Losslessly builds a `TransferBitmap` from an aMule/eMule `.part.met` gap list.
     /// Any full 180 KiB blocks covered by downloaded intervals become bits in `block_bits`;
     /// partial block edges become `residual_spans` with zero byte loss.
-    pub fn from_amule_gaps(file_size: u64, gaps: &[GapRange]) -> Self {
+    pub fn from_emule_gaps(file_size: u64, gaps: &[GapRange]) -> Self {
         let mut bm = Self::new(file_size);
         if file_size == 0 {
             return bm;
@@ -301,8 +301,8 @@ impl TransferBitmap {
         bm
     }
 
-    /// Converts this `TransferBitmap` back into aMule-compatible inclusive `GapRange` intervals.
-    pub fn to_amule_gaps(&self) -> Vec<GapRange> {
+    /// Converts this `TransferBitmap` back into eMule-compatible inclusive `GapRange` intervals.
+    pub fn to_emule_gaps(&self) -> Vec<GapRange> {
         if self.file_size == 0 {
             return Vec::new();
         }

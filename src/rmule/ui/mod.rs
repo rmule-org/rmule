@@ -7,7 +7,7 @@ mod shared;
 mod statistics;
 mod transfers;
 
-use crate::rmule::amule::{self, ImportedAmuleData};
+use crate::rmule::emule::{self, ImportedEmuleData};
 use crate::rmule::config as rmule_config;
 use crate::rmule::defaults;
 use crate::rmule::ed2k;
@@ -44,7 +44,7 @@ pub enum NavTab {
     Friends,
     Statistics,
     Preferences,
-    ImportAmule,
+    ImportEmule,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +179,7 @@ pub struct RMuleApp {
     pub poll_gen: u64,
     pub last_state_rev: u64,
     pub search_results: Vec<SearchResult>,
-    pub detected_amule_dirs: Vec<PathBuf>,
+    pub detected_emule_dirs: Vec<PathBuf>,
     pub last_import_report: Option<ImportReport>,
     pub status_banner: Option<(String, bool)>,
     pub next_id: u64,
@@ -229,12 +229,12 @@ impl RMuleApp {
 
     pub fn new_with_ipc(ipc: IpcClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = RMuleConfig::default();
-        let detected = amule::detect_default_amule_dirs();
+        let detected = emule::detect_default_emule_dirs();
         let default_import_hint = detected
             .first()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| {
-                crate::rmule::storage::platform::candidate_amule_dirs()
+                crate::rmule::storage::platform::candidate_emule_dirs()
                     .into_iter()
                     .next()
                     .map(|p| p.display().to_string())
@@ -247,7 +247,7 @@ impl RMuleApp {
         });
         let import_path_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("aMule directory or file path (server.met, *.part.met, known.met, nodes.dat, emfriends.met)")
+                .placeholder("aMule/eMule directory or file path (server.met, *.part.met, known.met, nodes.dat, emfriends.met)")
                 .default_value(default_import_hint)
         });
         let search_query_input = cx.new(|cx| {
@@ -434,7 +434,7 @@ impl RMuleApp {
             poll_gen: 0,
             last_state_rev: 0,
             search_results: Vec::new(),
-            detected_amule_dirs: detected.clone(),
+            detected_emule_dirs: detected.clone(),
             last_import_report: None,
             status_banner: None,
             next_id: init_next_id,
@@ -474,14 +474,14 @@ impl RMuleApp {
         app.push_log(
             LogLevel::Info,
             "rMule",
-            "rMule started (Rust + GPUI Kit). Use 'Import (aMule)' to migrate existing aMule files.",
+            "rMule started (Rust + GPUI Kit). Use 'Import (aMule/eMule)' to migrate existing aMule/eMule files.",
         );
         if !detected.is_empty() {
             app.push_log(
                 LogLevel::Success,
                 "Import",
                 format!(
-                    "Detected {} local aMule profile directory(s) available for read-only import.",
+                    "Detected {} local aMule/eMule profile directories available for read-only import.",
                     detected.len()
                 ),
             );
@@ -1160,7 +1160,7 @@ impl RMuleApp {
 
     pub fn apply_imported_data(
         &mut self,
-        data: ImportedAmuleData,
+        data: ImportedEmuleData,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1275,11 +1275,11 @@ impl RMuleApp {
 
         let summary = data.report.summary_line();
         if data.report.warnings.is_empty() {
-            self.push_log(LogLevel::Success, "aMule Import", summary.clone());
+            self.push_log(LogLevel::Success, "aMule/eMule Import", summary.clone());
             self.set_banner(summary, false);
         } else {
             for w in &data.report.warnings {
-                self.push_log(LogLevel::Warning, "aMule Import", w.clone());
+                self.push_log(LogLevel::Warning, "aMule/eMule Import", w.clone());
             }
             self.set_banner(
                 format!("{} ({} warning(s))", summary, data.report.warnings.len()),
@@ -1305,9 +1305,9 @@ impl RMuleApp {
         }
         let next_id = self.next_id;
         let data = if path.is_dir() {
-            amule::import_amule_directory(&path, next_id)
+            emule::import_emule_directory(&path, next_id)
         } else {
-            amule::import_single_file(&path, next_id)
+            emule::import_single_file(&path, next_id)
         };
         self.apply_imported_data(data, window, cx);
     }
@@ -1317,7 +1317,7 @@ impl RMuleApp {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Select aMule Profile Directory to Import into rMule".into()),
+            prompt: Some("Select aMule/eMule Profile Directory to Import into rMule".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -1340,7 +1340,7 @@ impl RMuleApp {
             directories: false,
             multiple: true,
             prompt: Some(
-                "Select aMule File(s) (server.met, *.part.met, known.met, nodes.dat, emfriends.met)"
+                "Select aMule/eMule File(s) (server.met, *.part.met, known.met, nodes.dat, emfriends.met)"
                     .into(),
             ),
         });
@@ -1358,20 +1358,20 @@ impl RMuleApp {
 
     pub fn generate_and_import_sample(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.daemon_pid.is_some() {
-            self.dispatch_rpc(RpcRequest::GenerateDemoAmule, window, cx);
+            self.dispatch_rpc(RpcRequest::GenerateDemoEmule, window, cx);
             return;
         }
-        let sample_dir = std::env::temp_dir().join("rmule_demo_amule_profile");
-        match amule::generate_sample_amule_dir(&sample_dir) {
+        let sample_dir = std::env::temp_dir().join("rmule_demo_emule_profile");
+        match emule::generate_sample_emule_dir(&sample_dir) {
             Ok(()) => {
                 self.import_path_input.update(cx, |s, cx| {
                     s.set_value(sample_dir.display().to_string(), window, cx)
                 });
                 self.push_log(
                     LogLevel::Info,
-                    "aMule Import",
+                    "aMule/eMule Import",
                     format!(
-                        "Generated demo aMule profile at {} for import verification.",
+                        "Generated demo aMule/eMule profile at {} for import verification.",
                         sample_dir.display()
                     ),
                 );
@@ -1380,7 +1380,7 @@ impl RMuleApp {
             Err(e) => {
                 self.push_log(
                     LogLevel::Error,
-                    "aMule Import",
+                    "aMule/eMule Import",
                     format!("Failed to create demo profile: {e}"),
                 );
                 self.set_banner(format!("Failed to generate demo profile: {e}"), true);
@@ -1603,7 +1603,7 @@ impl RMuleApp {
                 self.probe_and_connect_server(id, cx);
             } else {
                 self.set_banner(
-                    "No eD2K servers configured yet. Add one in Networks or import via Import (aMule).",
+                    "No eD2K servers configured yet. Add one in Networks or import via Import (aMule/eMule).",
                     true,
                 );
             }
@@ -1844,7 +1844,7 @@ impl RMuleApp {
     }
 
     pub fn export_server_met(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(bytes) = amule::server_met::write_server_met(&self.servers) else {
+        let Ok(bytes) = emule::server_met::write_server_met(&self.servers) else {
             self.set_banner("Failed to encode server.met", true);
             cx.notify();
             return;
@@ -2250,7 +2250,7 @@ impl RMuleApp {
             // Low-emphasis migration entry tucked quietly at the bottom of the sidebar
             .child(
                 h_flex()
-                    .id("nav-import-amule-subtle")
+                    .id("nav-import-emule-subtle")
                     .w_full()
                     .px_3()
                     .py_1p5()
@@ -2259,23 +2259,23 @@ impl RMuleApp {
                     .gap_2()
                     .items_center()
                     .cursor_pointer()
-                    .bg(if self.active_tab == NavTab::ImportAmule {
+                    .bg(if self.active_tab == NavTab::ImportEmule {
                         theme.accent
                     } else {
                         transparent_black()
                     })
-                    .text_color(if self.active_tab == NavTab::ImportAmule {
+                    .text_color(if self.active_tab == NavTab::ImportEmule {
                         theme.accent_foreground
                     } else {
                         theme.muted_foreground
                     })
                     .hover(|s| s.bg(theme.accent).text_color(theme.accent_foreground))
                     .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_tab = NavTab::ImportAmule;
+                        this.active_tab = NavTab::ImportEmule;
                         cx.notify();
                     }))
                     .child(Icon::new(IconName::FolderOpen).size(px(14.0)))
-                    .child(div().text_xs().child("Import from aMule...")),
+                    .child(div().text_xs().child("Import from aMule/eMule...")),
             )
             .child(
                 v_flex()
@@ -2430,7 +2430,7 @@ impl Render for RMuleApp {
             NavTab::Friends => self.render_friends_view(window, cx).into_any_element(),
             NavTab::Statistics => self.render_statistics_view(window, cx).into_any_element(),
             NavTab::Preferences => self.render_preferences_view(window, cx).into_any_element(),
-            NavTab::ImportAmule => self.render_import_view(window, cx).into_any_element(),
+            NavTab::ImportEmule => self.render_import_view(window, cx).into_any_element(),
         };
 
         let show_remote = self.show_remote_bar;

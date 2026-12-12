@@ -1,6 +1,6 @@
-//! Parser & writer for aMule `known2_64.met` (AICH SHA-1 hashsets database).
+//! Parser & writer for aMule/eMule `known2_64.met` (AICH SHA-1 hashsets database).
 
-use crate::rmule::amule::tag::{
+use crate::rmule::emule::tag::{
     MetError, MetResult, read_bytes, read_u8, read_u16_le, read_u32_le,
 };
 use crate::rmule::model::AichHashSetEntry;

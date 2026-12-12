@@ -15,7 +15,7 @@
 //!   rmule-cli add <ed2k://...>                    Add ed2k:// link
 //!   rmule-cli transfers                           List active & completed downloads
 //!   rmule-cli pause|resume|remove <ID>            Control a download task
-//!   rmule-cli import <PATH>                       Import aMule profile/file
+//!   rmule-cli import <PATH>                       Import aMule/eMule profile/file
 //!   rmule-cli stop                                Gracefully flush & stop daemon
 
 use rmule::ipc::client::IpcClient;
@@ -233,7 +233,7 @@ fn main() {
             let path = positional
                 .get(1)
                 .map(|s| s.as_str())
-                .unwrap_or_else(|| die("Usage: rmule-cli import <amule_path>"));
+                .unwrap_or_else(|| die("Usage: rmule-cli import <PATH>"));
             match call_state(
                 &client,
                 RpcRequest::ImportPath {
@@ -664,7 +664,7 @@ fn print_help() {
            add <ed2k://...>         Add ed2k:// file or server link\n\
            transfers                List transfers with progress bars\n\
            pause|resume|remove <ID> Control a transfer\n\
-           import <PATH>            Import aMule profile or file\n\
+           import <PATH>            Import aMule/eMule profile or file\n\
            stop                     Flush snapshots and stop rmuled"
     );
 }

@@ -1,6 +1,6 @@
-//! Dedicated aMule compatibility & read-only import module for rMule.
+//! Dedicated aMule/eMule compatibility and read-only import module for rMule.
 //!
-//! Only aMule-specific binary/text format parsing and migration live here;
+//! Only legacy aMule/eMule binary/text format parsing and migration live here;
 //! core rMule models, config, MD4/eD2K hashing, networking, and UI live in `crate::rmule`.
 
 pub mod cancelled_met;
@@ -31,7 +31,7 @@ use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default)]
-pub struct ImportedAmuleData {
+pub struct ImportedEmuleData {
     pub config: Option<RMuleConfig>,
     pub identity: Option<ClientIdentity>,
     pub categories: Vec<DownloadCategory>,
@@ -49,17 +49,17 @@ pub struct ImportedAmuleData {
     pub report: ImportReport,
 }
 
-/// Detects standard local aMule profile directories across macOS, Linux, and Windows.
-pub fn detect_default_amule_dirs() -> Vec<PathBuf> {
-    crate::rmule::storage::platform::candidate_amule_dirs()
+/// Detects standard local aMule/eMule profile directories across macOS, Linux, and Windows.
+pub fn detect_default_emule_dirs() -> Vec<PathBuf> {
+    crate::rmule::storage::platform::candidate_emule_dirs()
         .into_iter()
         .filter(|p| p.exists())
         .collect()
 }
 
-/// Imports an entire aMule configuration/profile directory (read-only; never modifies source files).
-pub fn import_amule_directory(dir: &Path, next_id: u64) -> ImportedAmuleData {
-    let mut data = ImportedAmuleData::default();
+/// Imports an entire aMule/eMule configuration/profile directory (read-only; never modifies source files).
+pub fn import_emule_directory(dir: &Path, next_id: u64) -> ImportedEmuleData {
+    let mut data = ImportedEmuleData::default();
     data.report.source_path = dir.display().to_string();
     let mut id_cursor = next_id;
 
@@ -394,14 +394,14 @@ pub fn import_amule_directory(dir: &Path, next_id: u64) -> ImportedAmuleData {
     data
 }
 
-/// Imports a single aMule file (`amule.conf`, `server.met`, `known.met`, `*.part.met`,
+/// Imports a single aMule/eMule file (`server.met`, `known.met`, `*.part.met`,
 /// `nodes.dat`, `emfriends.met`, `shareddir.dat`, `addresses.dat`, `ipfilter.dat`, or `ed2k://` list).
-pub fn import_single_file(path: &Path, next_id: u64) -> ImportedAmuleData {
+pub fn import_single_file(path: &Path, next_id: u64) -> ImportedEmuleData {
     if path.is_dir() {
-        return import_amule_directory(path, next_id);
+        return import_emule_directory(path, next_id);
     }
 
-    let mut data = ImportedAmuleData::default();
+    let mut data = ImportedEmuleData::default();
     data.report.source_path = path.display().to_string();
     let fname = path
         .file_name()
@@ -410,7 +410,7 @@ pub fn import_single_file(path: &Path, next_id: u64) -> ImportedAmuleData {
 
     if fname.ends_with(".conf") {
         data.report.warnings.push(
-            "amule.conf import is disabled; rMule uses native rmule.toml (edit settings in Preferences)."
+            "rMule uses rmule.toml. Edit settings in Preferences."
                 .to_string(),
         );
         return data;
@@ -724,14 +724,14 @@ pub fn import_single_file(path: &Path, next_id: u64) -> ImportedAmuleData {
     }
 
     data.report.warnings.push(format!(
-        "Unrecognized aMule file format: {}",
+        "Unrecognized aMule/eMule file format: {}",
         path.display()
     ));
     data
 }
 
-/// Generates a realistic binary aMule profile directory for testing import into rMule.
-pub fn generate_sample_amule_dir(dir: &Path) -> io::Result<()> {
+/// Generates a realistic binary aMule/eMule profile directory for testing import into rMule.
+pub fn generate_sample_emule_dir(dir: &Path) -> io::Result<()> {
     let temp_dir = dir.join("Temp");
     let incoming_dir = dir.join("Incoming");
     fs::create_dir_all(&temp_dir)?;

@@ -252,7 +252,7 @@ impl RMuleApp {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Add transfers/shared files or import data via Import (aMule) to view breakdown charts."),
+                                .child("Add transfers/shared files or import data via Import (aMule/eMule) to view breakdown charts."),
                         )
                     })
                     .children(type_counts.into_iter().enumerate().map(|(i, (ftype, count))| {

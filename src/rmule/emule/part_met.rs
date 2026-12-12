@@ -1,7 +1,7 @@
-use crate::rmule::amule::known_met::{
+use crate::rmule::emule::known_met::{
     FT_AICH_HASH, FT_FILENAME, FT_FILESIZE, FT_FILESIZE_HI, FT_FILETYPE,
 };
-use crate::rmule::amule::tag::{
+use crate::rmule::emule::tag::{
     MetError, MetResult, MetTag, read_hash16, read_tag, read_u8, read_u16_le, read_u32_le,
     write_tag,
 };
@@ -213,7 +213,7 @@ pub fn parse_part_met(
         is_native_rmdl: false,
     };
     item.recompute_completed_from_gaps();
-    item.bitmap = Some(crate::rmule::storage::bitmap::TransferBitmap::from_amule_gaps(
+    item.bitmap = Some(crate::rmule::storage::bitmap::TransferBitmap::from_emule_gaps(
         item.file_size,
         &item.gaps,
     ));

@@ -1,6 +1,6 @@
-//! Parser & writer for aMule `cancelled.met` (previously cancelled MD4 file hashes).
+//! Parser & writer for aMule/eMule `cancelled.met` (previously cancelled MD4 file hashes).
 
-use crate::rmule::amule::tag::{
+use crate::rmule::emule::tag::{
     MetError, MetResult, read_hash16, read_tag, read_u8, read_u32_le,
 };
 use std::io::{Cursor, Write};
