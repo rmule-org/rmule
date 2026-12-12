@@ -2411,6 +2411,68 @@ pub fn parse_and_validate_request_parts(
     Some((hash, ranges))
 }
 
+/// Parses and validates an eMule `OP_REQUESTPARTS_I64` (0xC5, 0xA3) payload (64-bit offsets).
+/// Returns `None` if malformed or if any non-empty range exceeds `ED2K_MAX_REQUEST_PART_LEN` (180 KiB).
+pub fn parse_and_validate_request_parts_i64(
+    body: &[u8],
+    file_size: u64,
+) -> Option<([u8; 16], Vec<(u64, u64)>)> {
+    if body.len() < 64 {
+        return None;
+    }
+    let mut hash = [0u8; 16];
+    hash.copy_from_slice(&body[0..16]);
+    let mut ranges = Vec::with_capacity(3);
+    for i in 0..3 {
+        let so = 16 + i * 8;
+        let eo = 40 + i * 8;
+        let start = u64::from_le_bytes([
+            body[so],
+            body[so + 1],
+            body[so + 2],
+            body[so + 3],
+            body[so + 4],
+            body[so + 5],
+            body[so + 6],
+            body[so + 7],
+        ]);
+        let end = u64::from_le_bytes([
+            body[eo],
+            body[eo + 1],
+            body[eo + 2],
+            body[eo + 3],
+            body[eo + 4],
+            body[eo + 5],
+            body[eo + 6],
+            body[eo + 7],
+        ]);
+        if start == 0 && end == 0 {
+            continue;
+        }
+        if start >= end || start >= file_size {
+            continue;
+        }
+        let clamped_end = end.min(file_size);
+        if clamped_end.saturating_sub(start) > ED2K_MAX_REQUEST_PART_LEN {
+            return None;
+        }
+        ranges.push((start, clamped_end));
+    }
+    Some((hash, ranges))
+}
+
+/// Builds an `OP_HASHSETANSWER` (0x52) frame: `[file_hash: 16B][count: u16 LE][count * 16B]`.
+pub fn build_hashset_answer(file_hash: &[u8; 16], part_hashes: &[[u8; 16]]) -> Vec<u8> {
+    let count = part_hashes.len().min(u16::MAX as usize);
+    let mut body = Vec::with_capacity(18 + count * 16);
+    body.extend_from_slice(file_hash);
+    body.extend_from_slice(&(count as u16).to_le_bytes());
+    for h in part_hashes.iter().take(count) {
+        body.extend_from_slice(h);
+    }
+    frame_packet(OP_EDONKEYHEADER, OP_HASHSETANSWER, &body)
+}
+
 /// eMule / aMule TCP protocol obfuscation magic constants (`EncryptedStreamSocket.h`).
 pub const OBFUSCATION_MAGIC_SYNC: u32 = 0x835E_6FC4;
 const OBFUSCATION_MAGIC_REQUESTER: u8 = 34;
@@ -2847,6 +2909,17 @@ pub fn handle_inbound_peer<F>(
                                     }
                                 }
                             }
+                            OP_HASHSETREQUEST if body.len() >= 16 => {
+                                let mut h = [0u8; 16];
+                                h.copy_from_slice(&body[0..16]);
+                                if let Some(sf) = shared_files.iter().find(|f| f.file_hash == h) {
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &mut send_rc4,
+                                        build_hashset_answer(&sf.file_hash, &sf.part_hashes),
+                                    );
+                                }
+                            }
                             OP_REQUESTPARTS if body.len() >= 40 => {
                                 if !upload_ctrl.has_slot(peer_key) {
                                     pos += 5 + plen;
@@ -2916,6 +2989,68 @@ pub fn handle_inbound_peer<F>(
                                 }
                             }
                             _ => {}
+                        }
+                    } else if proto == OP_EMULEPROT
+                        && op == OP_REQUESTPARTS_I64
+                        && body.len() >= 64
+                        && upload_ctrl.has_slot(peer_key)
+                    {
+                        let mut h = [0u8; 16];
+                        h.copy_from_slice(&body[0..16]);
+                        let sf_opt = requested_file
+                            .as_ref()
+                            .filter(|f| f.file_hash == h)
+                            .or_else(|| shared_files.iter().find(|f| f.file_hash == h));
+                        if let Some(sf) = sf_opt
+                            && let Some((_, ranges)) =
+                                parse_and_validate_request_parts_i64(body, sf.file_size)
+                            && let Some(ref path) = sf.file_path
+                            && let Ok(file) = std::fs::File::open(path)
+                        {
+                            for (start, end) in ranges {
+                                let mut cur = start;
+                                while cur < end && !shutdown.load(Ordering::Acquire) {
+                                    let chunk_len = ((end - cur) as usize).min(10_240);
+                                    let mut chunk = vec![0u8; chunk_len];
+                                    if crate::rmule::storage::platform::read_exact_or_zero_at(
+                                        &file,
+                                        cur,
+                                        &mut chunk,
+                                    )
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                    let mut pkt_body = Vec::with_capacity(32 + chunk_len);
+                                    pkt_body.extend_from_slice(&sf.file_hash);
+                                    pkt_body.extend_from_slice(&cur.to_le_bytes());
+                                    pkt_body
+                                        .extend_from_slice(&(cur + chunk_len as u64).to_le_bytes());
+                                    pkt_body.extend_from_slice(&chunk);
+                                    if write_frame(
+                                        &mut stream,
+                                        &mut send_rc4,
+                                        frame_packet(OP_EMULEPROT, OP_SENDINGPART_I64, &pkt_body),
+                                    )
+                                    .is_err()
+                                    {
+                                        return;
+                                    }
+                                    cur += chunk_len as u64;
+                                    uploaded_total += chunk_len as u64;
+                                    upload_ctrl.pace_upload(
+                                        chunk_len as u64,
+                                        max_upload_kbps,
+                                        shutdown,
+                                    );
+                                    let elapsed = started.elapsed().as_secs_f64().max(0.05);
+                                    on_upload(
+                                        &sf.file_name,
+                                        uploaded_total,
+                                        (uploaded_total as f64 / elapsed) as u64,
+                                    );
+                                }
+                            }
                         }
                     }
                     pos += 5 + plen;
@@ -3528,5 +3663,40 @@ mod tests {
                 "must only claim blocks from chunk 1 that peer actually has (got offset {s})"
             );
         }
+    }
+
+    #[test]
+    fn test_upload_hashset_answer_and_request_parts_i64() {
+        let fh = [0xAA; 16];
+        let p0 = [0x11; 16];
+        let p1 = [0x22; 16];
+        let ans = build_hashset_answer(&fh, &[p0, p1]);
+        assert_eq!(ans[0], OP_EDONKEYHEADER);
+        assert_eq!(ans[5], OP_HASHSETANSWER);
+        assert_eq!(&ans[6..22], &fh);
+        assert_eq!(u16::from_le_bytes([ans[22], ans[23]]), 2);
+        assert_eq!(&ans[24..40], &p0);
+        assert_eq!(&ans[40..56], &p1);
+
+        // 64-bit offsets above 4 GiB (5 GiB .. 5 GiB + 180 KiB)
+        let five_gib: u64 = 5 * 1024 * 1024 * 1024;
+        let mut body = Vec::new();
+        body.extend_from_slice(&fh);
+        body.extend_from_slice(&five_gib.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&(five_gib + ED2K_MAX_REQUEST_PART_LEN).to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+        body.extend_from_slice(&0u64.to_le_bytes());
+
+        let (parsed_hash, ranges) =
+            parse_and_validate_request_parts_i64(&body, five_gib + 1_000_000)
+                .expect("valid >4 GiB range");
+        assert_eq!(parsed_hash, fh);
+        assert_eq!(ranges, vec![(five_gib, five_gib + ED2K_MAX_REQUEST_PART_LEN)]);
+
+        // Oversized >180 KiB I64 range must be rejected
+        body[40..48].copy_from_slice(&(five_gib + ED2K_MAX_REQUEST_PART_LEN + 1).to_le_bytes());
+        assert!(parse_and_validate_request_parts_i64(&body, five_gib + 1_000_000).is_none());
     }
 }
