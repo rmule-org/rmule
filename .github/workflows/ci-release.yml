@@ -96,6 +96,8 @@ jobs:
 
       - name: Cache Cargo registry & target
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
 
       - name: Run headless daemon & core unit tests
         if: matrix.run_tests == true
