@@ -12,8 +12,11 @@ const OP_LOGINREQUEST: u8 = 0x01;
 const OP_OFFERFILES: u8 = 0x15;
 const OP_SEARCHREQUEST: u8 = 0x16;
 const OP_GETSOURCES: u8 = 0x19;
+const OP_CALLBACKREQUEST: u8 = 0x1C;
 const OP_SEARCHRESULT: u8 = 0x33;
 const OP_SERVERSTATUS: u8 = 0x34;
+const OP_CALLBACKREQUESTED: u8 = 0x35;
+const OP_CALLBACK_FAIL: u8 = 0x36;
 const OP_SERVERMESSAGE: u8 = 0x38;
 const OP_IDCHANGE: u8 = 0x40;
 const OP_FOUNDSOURCES: u8 = 0x42;
@@ -102,6 +105,14 @@ pub enum ServerTcpEvent {
     FoundSources {
         file_hash: [u8; 16],
         peers: Vec<(Ipv4Addr, u16)>,
+        low_id_sources: Vec<u32>,
+    },
+    CallbackRequested {
+        requester_ip: Ipv4Addr,
+        requester_port: u16,
+    },
+    CallbackFailed {
+        client_id: u32,
     },
 }
 
@@ -158,9 +169,27 @@ pub fn drain_ed2k_frames(buf: &mut Vec<u8>) -> Vec<ServerTcpEvent> {
                     events.push(ServerTcpEvent::SearchResults(results));
                 }
                 OP_FOUNDSOURCES => {
-                    if let Some((file_hash, peers)) = parse_found_sources(body) {
-                        events.push(ServerTcpEvent::FoundSources { file_hash, peers });
+                    if let Some((file_hash, peers, low_id_sources)) = parse_found_sources(body) {
+                        events.push(ServerTcpEvent::FoundSources {
+                            file_hash,
+                            peers,
+                            low_id_sources,
+                        });
                     }
+                }
+                OP_CALLBACKREQUESTED if body.len() >= 6 => {
+                    let requester_ip = Ipv4Addr::new(body[0], body[1], body[2], body[3]);
+                    let requester_port = u16::from_le_bytes([body[4], body[5]]);
+                    if requester_port > 0 {
+                        events.push(ServerTcpEvent::CallbackRequested {
+                            requester_ip,
+                            requester_port,
+                        });
+                    }
+                }
+                OP_CALLBACK_FAIL if body.len() >= 4 => {
+                    let client_id = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+                    events.push(ServerTcpEvent::CallbackFailed { client_id });
                 }
                 _ => {}
             }
@@ -488,7 +517,10 @@ pub fn connect_ed2k_server(
                             }
                             server_messages.push(msg);
                         }
-                        ServerTcpEvent::SearchResults(_) | ServerTcpEvent::FoundSources { .. } => {}
+                        ServerTcpEvent::SearchResults(_)
+                        | ServerTcpEvent::FoundSources { .. }
+                        | ServerTcpEvent::CallbackRequested { .. }
+                        | ServerTcpEvent::CallbackFailed { .. } => {}
                     }
                 }
                 if client_id.is_some() && users.is_some() {
@@ -944,8 +976,19 @@ pub fn parse_udp_search_result_packet(body: &[u8], origin: &str) -> Vec<SearchRe
     out
 }
 
+/// Builds a TCP `OP_CALLBACKREQUEST` (0x1C) packet asking the connected eD2K server
+/// to instruct a LowID peer (`target_client_id < HIGH_ID_THRESHOLD`) to connect back to us.
+pub fn build_callback_request_packet(target_client_id: u32) -> Vec<u8> {
+    frame_packet(
+        OP_EDONKEYHEADER,
+        OP_CALLBACKREQUEST,
+        &target_client_id.to_le_bytes(),
+    )
+}
+
 /// Parses TCP `OP_FOUNDSOURCES` (0x42) payload: `[16-byte hash][count: u8][count * (ip: u32, port: u16)]`.
-pub fn parse_found_sources(body: &[u8]) -> Option<([u8; 16], Vec<(Ipv4Addr, u16)>)> {
+/// Returns `(file_hash, high_id_peers, low_id_client_ids)`.
+pub fn parse_found_sources(body: &[u8]) -> Option<([u8; 16], Vec<(Ipv4Addr, u16)>, Vec<u32>)> {
     if body.len() < 17 {
         return None;
     }
@@ -953,6 +996,7 @@ pub fn parse_found_sources(body: &[u8]) -> Option<([u8; 16], Vec<(Ipv4Addr, u16)
     file_hash.copy_from_slice(&body[0..16]);
     let count = body[16] as usize;
     let mut peers = Vec::with_capacity(count);
+    let mut low_ids = Vec::new();
     for i in 0..count {
         let off = 17 + i * 6;
         if off + 6 > body.len() {
@@ -960,13 +1004,14 @@ pub fn parse_found_sources(body: &[u8]) -> Option<([u8; 16], Vec<(Ipv4Addr, u16)
         }
         let ip_u32 = u32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
         let port = u16::from_le_bytes([body[off + 4], body[off + 5]]);
-        // Only HighID peers (>= 2^24) are directly reachable via TCP connect
         if ip_u32 >= HIGH_ID_THRESHOLD && port > 0 {
             let ip = Ipv4Addr::new(body[off], body[off + 1], body[off + 2], body[off + 3]);
             peers.push((ip, port));
+        } else if ip_u32 > 0 && ip_u32 < HIGH_ID_THRESHOLD {
+            low_ids.push(ip_u32);
         }
     }
-    Some((file_hash, peers))
+    Some((file_hash, peers, low_ids))
 }
 
 /// Runs a multi-server eD2K UDP global search (`OP_GLOBSEARCHREQ` 0x98 + `OP_GLOBSEARCHREQ2` 0x92),
@@ -1150,7 +1195,7 @@ pub fn query_udp_sources(
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
             Ok((n, _)) if n >= 19 && buf[0] == OP_EDONKEYHEADER && buf[1] == OP_GLOBFOUNDSOURCES => {
-                if let Some((h, found)) = parse_found_sources(&buf[2..n])
+                if let Some((h, found, _)) = parse_found_sources(&buf[2..n])
                     && h == *file_hash
                 {
                     for p in found {
@@ -2811,5 +2856,57 @@ mod tests {
         assert!(d1 >= Duration::from_millis(40));
         assert!(d2 >= Duration::from_millis(40));
         assert!(t0.elapsed() >= Duration::from_millis(85));
+    }
+
+    #[test]
+    fn test_lowid_callback_request_and_frame_parsing() {
+        // 1. Verify OP_CALLBACKREQUEST (0x1C) wire layout for LowID 12345 (0x00003039)
+        let req = build_callback_request_packet(12_345);
+        assert_eq!(req, vec![0xE3, 0x05, 0x00, 0x00, 0x00, 0x1C, 0x39, 0x30, 0x00, 0x00]);
+
+        // 2. Real wire frames: OP_CALLBACKREQUESTED (0x35) + OP_CALLBACK_FAIL (0x36) + OP_FOUNDSOURCES (0x42)
+        let mut wire = Vec::new();
+        // OP_CALLBACKREQUESTED: 203.0.113.42 port 4662 (0x1236)
+        wire.extend_from_slice(&[0xE3, 0x07, 0x00, 0x00, 0x00, 0x35, 203, 0, 113, 42, 0x36, 0x12]);
+        // OP_CALLBACK_FAIL: LowID 9999 (0x0000270F)
+        wire.extend_from_slice(&[0xE3, 0x05, 0x00, 0x00, 0x00, 0x36, 0x0F, 0x27, 0x00, 0x00]);
+        // OP_FOUNDSOURCES: 16-byte hash + count=2 (1 HighID 198.51.100.7:4662, 1 LowID 4242)
+        let mut fs = vec![0x11; 16];
+        fs.push(2);
+        fs.extend_from_slice(&[198, 51, 100, 7, 0x36, 0x12]);
+        fs.extend_from_slice(&4242u32.to_le_bytes());
+        fs.extend_from_slice(&4662u16.to_le_bytes());
+        wire.extend_from_slice(&frame_packet(OP_EDONKEYHEADER, OP_FOUNDSOURCES, &fs));
+
+        let events = drain_ed2k_frames(&mut wire);
+        assert!(wire.is_empty());
+        assert_eq!(events.len(), 3);
+
+        match &events[0] {
+            ServerTcpEvent::CallbackRequested {
+                requester_ip,
+                requester_port,
+            } => {
+                assert_eq!(*requester_ip, Ipv4Addr::new(203, 0, 113, 42));
+                assert_eq!(*requester_port, 4662);
+            }
+            other => panic!("expected CallbackRequested, got {other:?}"),
+        }
+        match &events[1] {
+            ServerTcpEvent::CallbackFailed { client_id } => assert_eq!(*client_id, 9999),
+            other => panic!("expected CallbackFailed, got {other:?}"),
+        }
+        match &events[2] {
+            ServerTcpEvent::FoundSources {
+                file_hash,
+                peers,
+                low_id_sources,
+            } => {
+                assert_eq!(*file_hash, [0x11; 16]);
+                assert_eq!(peers, &vec![(Ipv4Addr::new(198, 51, 100, 7), 4662)]);
+                assert_eq!(low_id_sources, &vec![4242]);
+            }
+            other => panic!("expected FoundSources, got {other:?}"),
+        }
     }
 }
