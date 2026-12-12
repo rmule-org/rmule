@@ -396,7 +396,7 @@ impl DaemonState {
     pub fn persist_config_best_effort(&self) {
         let _ = fs::create_dir_all(&self.config_dir);
         let toml_path = self.config_dir.join("rmule.toml");
-        let _ = fs::write(toml_path, rmule_config::format_rmule_toml(&self.config));
+        let _ = rmule_config::save_rmule_toml_atomic(&toml_path, &self.config);
     }
 
     pub fn load_persisted_state_best_effort(&mut self) {
