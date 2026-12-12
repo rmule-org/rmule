@@ -415,10 +415,10 @@ fn import_ipfilter(path: &Path, name: &str, data: &mut ImportedEmuleData) {
     };
     let text = match bytes.as_slice() {
         [0xFF, 0xFE, rest @ ..] => String::from_utf16_lossy(
-            &rest.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect::<Vec<_>>(),
+            &rest.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect::<Vec<_>>(),
         ),
         [0xFE, 0xFF, rest @ ..] => String::from_utf16_lossy(
-            &rest.chunks_exact(2).map(|pair| u16::from_be_bytes([pair[0], pair[1]])).collect::<Vec<_>>(),
+            &rest.as_chunks::<2>().0.iter().copied().map(u16::from_be_bytes).collect::<Vec<_>>(),
         ),
         _ => String::from_utf8(bytes)
             .unwrap_or_else(|err| err.into_bytes().into_iter().map(char::from).collect()),
