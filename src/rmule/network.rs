@@ -1,5 +1,5 @@
 use crate::rmule::model::{RMuleConfig, SearchResult, SharedFile, infer_file_type};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2113,19 +2113,172 @@ pub fn build_peer_hello_answer(
     frame_packet(OP_EDONKEYHEADER, OP_HELLOANSWER, &body)
 }
 
+/// Maximum bytes permitted in a single `OP_REQUESTPARTS` range per the eD2K protocol (180 KiB).
+pub const ED2K_MAX_REQUEST_PART_LEN: u64 = 184_320;
+
+/// Default number of concurrent active upload slots (matching aMule's ~4 upload slots).
+pub const DEFAULT_UPLOAD_SLOTS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadSlotDecision {
+    Granted,
+    Queued(u16),
+    QueueFull,
+}
+
+#[derive(Default)]
+struct UploadQueueState {
+    active_slots: HashSet<String>,
+    waiting_queue: VecDeque<String>,
+}
+
+/// Coordinates upload slots, bounded waiting queue, and global upload bandwidth pacing
+/// across all concurrent inbound P2P peer handlers.
+pub struct UploadController {
+    max_slots: usize,
+    queue: Mutex<UploadQueueState>,
+    pace_clock: Mutex<Instant>,
+}
+
+impl UploadController {
+    pub fn new(max_slots: usize) -> Self {
+        Self {
+            max_slots: max_slots.max(1),
+            queue: Mutex::new(UploadQueueState::default()),
+            pace_clock: Mutex::new(Instant::now()),
+        }
+    }
+
+    pub fn request_slot(&self, peer_key: &str, max_queue_size: usize) -> UploadSlotDecision {
+        let mut st = self.queue.lock().unwrap();
+        if st.active_slots.contains(peer_key) {
+            return UploadSlotDecision::Granted;
+        }
+        if st.active_slots.len() < self.max_slots {
+            st.waiting_queue.retain(|k| k != peer_key);
+            st.active_slots.insert(peer_key.to_string());
+            return UploadSlotDecision::Granted;
+        }
+        if let Some(pos) = st.waiting_queue.iter().position(|k| k == peer_key) {
+            return UploadSlotDecision::Queued((pos + 1).min(u16::MAX as usize) as u16);
+        }
+        if max_queue_size == 0 || st.waiting_queue.len() >= max_queue_size {
+            return UploadSlotDecision::QueueFull;
+        }
+        st.waiting_queue.push_back(peer_key.to_string());
+        let rank = st.waiting_queue.len().min(u16::MAX as usize) as u16;
+        UploadSlotDecision::Queued(rank)
+    }
+
+    pub fn has_slot(&self, peer_key: &str) -> bool {
+        self.queue.lock().unwrap().active_slots.contains(peer_key)
+    }
+
+    pub fn release_peer(&self, peer_key: &str) {
+        let mut st = self.queue.lock().unwrap();
+        st.active_slots.remove(peer_key);
+        st.waiting_queue.retain(|k| k != peer_key);
+    }
+
+    /// Global upload rate limiter shared across all active upload connections.
+    /// Reserves transmission time for `bytes` on a shared virtual clock and sleeps until allowed.
+    pub fn pace_upload(&self, bytes: u64, max_upload_kbps: u32, shutdown: &AtomicBool) -> Duration {
+        if max_upload_kbps == 0 || bytes == 0 {
+            return Duration::ZERO;
+        }
+        let limit_bps = u64::from(max_upload_kbps) * 1024;
+        let step = Duration::from_secs_f64(bytes as f64 / limit_bps as f64);
+        let sleep_dur = {
+            let mut next_at = self.pace_clock.lock().unwrap();
+            let now = Instant::now();
+            let base = if *next_at > now { *next_at } else { now };
+            let scheduled = base + step;
+            *next_at = scheduled;
+            scheduled.saturating_duration_since(now)
+        };
+        let capped = sleep_dur.min(Duration::from_secs(2));
+        let mut remaining = capped;
+        while !remaining.is_zero() && !shutdown.load(Ordering::Acquire) {
+            let slice = remaining.min(Duration::from_millis(50));
+            std::thread::sleep(slice);
+            remaining = remaining.saturating_sub(slice);
+        }
+        capped
+    }
+}
+
+/// Parses and validates an eD2K `OP_REQUESTPARTS` (0x47) payload.
+/// Returns `None` if malformed or if any non-empty range exceeds `ED2K_MAX_REQUEST_PART_LEN` (180 KiB).
+pub fn parse_and_validate_request_parts(
+    body: &[u8],
+    file_size: u64,
+) -> Option<([u8; 16], Vec<(u64, u64)>)> {
+    if body.len() < 40 {
+        return None;
+    }
+    let mut hash = [0u8; 16];
+    hash.copy_from_slice(&body[0..16]);
+    let mut ranges = Vec::with_capacity(3);
+    for i in 0..3 {
+        let so = 16 + i * 4;
+        let eo = 28 + i * 4;
+        let start = u64::from(u32::from_le_bytes([
+            body[so],
+            body[so + 1],
+            body[so + 2],
+            body[so + 3],
+        ]));
+        let end = u64::from(u32::from_le_bytes([
+            body[eo],
+            body[eo + 1],
+            body[eo + 2],
+            body[eo + 3],
+        ]));
+        if start == 0 && end == 0 {
+            continue;
+        }
+        if start >= end || start >= file_size {
+            continue;
+        }
+        let clamped_end = end.min(file_size);
+        if clamped_end.saturating_sub(start) > ED2K_MAX_REQUEST_PART_LEN {
+            return None;
+        }
+        ranges.push((start, clamped_end));
+    }
+    Some((hash, ranges))
+}
+
 /// Handles a single inbound eD2K peer TCP connection (for HighID port reachability + real file uploads).
+#[allow(clippy::too_many_arguments)]
 pub fn handle_inbound_peer<F>(
     mut stream: TcpStream,
+    peer_key: &str,
     nick: &str,
     client_port: u16,
     user_hash: Option<[u8; 16]>,
     max_upload_kbps: u32,
+    upload_queue_size: usize,
+    upload_ctrl: &UploadController,
     shared_files: Vec<SharedFile>,
     shutdown: &AtomicBool,
     mut on_upload: F,
 ) where
     F: FnMut(&str, u64, u64),
 {
+    struct PeerUploadReleaseGuard<'a> {
+        ctrl: &'a UploadController,
+        key: &'a str,
+    }
+    impl Drop for PeerUploadReleaseGuard<'_> {
+        fn drop(&mut self) {
+            self.ctrl.release_peer(self.key);
+        }
+    }
+    let _release_guard = PeerUploadReleaseGuard {
+        ctrl: upload_ctrl,
+        key: peer_key,
+    };
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
@@ -2208,14 +2361,32 @@ pub fn handle_inbound_peer<F>(
                                 h.copy_from_slice(&body[0..16]);
                                 if let Some(sf) = shared_files.iter().find(|f| f.file_hash == h) {
                                     requested_file = Some(sf.clone());
-                                    let _ = stream.write_all(&frame_packet(
-                                        OP_EDONKEYHEADER,
-                                        OP_ACCEPTUPLOADREQ,
-                                        &[],
-                                    ));
+                                    match upload_ctrl.request_slot(peer_key, upload_queue_size) {
+                                        UploadSlotDecision::Granted => {
+                                            let _ = stream.write_all(&frame_packet(
+                                                OP_EDONKEYHEADER,
+                                                OP_ACCEPTUPLOADREQ,
+                                                &[],
+                                            ));
+                                        }
+                                        UploadSlotDecision::Queued(rank) => {
+                                            let mut qr = [0u8; 12];
+                                            qr[0..2].copy_from_slice(&rank.to_le_bytes());
+                                            let _ = stream.write_all(&frame_packet(
+                                                OP_EDONKEYHEADER,
+                                                OP_QUEUERANKING,
+                                                &qr,
+                                            ));
+                                        }
+                                        UploadSlotDecision::QueueFull => {}
+                                    }
                                 }
                             }
                             OP_REQUESTPARTS if body.len() >= 40 => {
+                                if !upload_ctrl.has_slot(peer_key) {
+                                    pos += 5 + plen;
+                                    continue;
+                                }
                                 let mut h = [0u8; 16];
                                 h.copy_from_slice(&body[0..16]);
                                 let sf_opt = requested_file
@@ -2223,30 +2394,13 @@ pub fn handle_inbound_peer<F>(
                                     .filter(|f| f.file_hash == h)
                                     .or_else(|| shared_files.iter().find(|f| f.file_hash == h));
                                 if let Some(sf) = sf_opt
+                                    && let Some((_, ranges)) =
+                                        parse_and_validate_request_parts(body, sf.file_size)
                                     && let Some(ref path) = sf.file_path
                                     && let Ok(file) = std::fs::File::open(path)
                                 {
-                                    let mut starts = [0u64; 3];
-                                    let mut ends = [0u64; 3];
-                                    for i in 0..3 {
-                                        let so = 16 + i * 4;
-                                        let eo = 28 + i * 4;
-                                        starts[i] = u64::from(u32::from_le_bytes([
-                                            body[so],
-                                            body[so + 1],
-                                            body[so + 2],
-                                            body[so + 3],
-                                        ]));
-                                        ends[i] = u64::from(u32::from_le_bytes([
-                                            body[eo],
-                                            body[eo + 1],
-                                            body[eo + 2],
-                                            body[eo + 3],
-                                        ]));
-                                    }
-                                    for i in 0..3 {
-                                        let mut cur = starts[i];
-                                        let end = ends[i].min(sf.file_size);
+                                    for (start, end) in ranges {
+                                        let mut cur = start;
                                         while cur < end && !shutdown.load(Ordering::Acquire) {
                                             let chunk_len = ((end - cur) as usize).min(10_240);
                                             let mut chunk = vec![0u8; chunk_len];
@@ -2278,23 +2432,12 @@ pub fn handle_inbound_peer<F>(
                                             }
                                             cur += chunk_len as u64;
                                             uploaded_total += chunk_len as u64;
+                                            upload_ctrl.pace_upload(
+                                                chunk_len as u64,
+                                                max_upload_kbps,
+                                                shutdown,
+                                            );
                                             let elapsed = started.elapsed().as_secs_f64().max(0.05);
-                                            if max_upload_kbps > 0 {
-                                                let limit_bps = u64::from(max_upload_kbps) * 1024;
-                                                let target_secs =
-                                                    uploaded_total as f64 / limit_bps as f64;
-                                                if target_secs > elapsed {
-                                                    let sleep_ms = ((target_secs - elapsed)
-                                                        * 1000.0)
-                                                        .min(250.0)
-                                                        as u64;
-                                                    if sleep_ms > 5 {
-                                                        std::thread::sleep(Duration::from_millis(
-                                                            sleep_ms,
-                                                        ));
-                                                    }
-                                                }
-                                            }
                                             on_upload(
                                                 &sf.file_name,
                                                 uploaded_total,
@@ -2606,5 +2749,67 @@ mod tests {
 
         proxy_handle.join().unwrap();
         target_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_parse_request_parts_rejects_oversized_range_and_accepts_180kib() {
+        // Real eD2K OP_REQUESTPARTS (0x47) wire body: 16-byte hash + 3x u32 start + 3x u32 end
+        let mut valid_body = Vec::new();
+        valid_body.extend_from_slice(&[0xAA; 16]);
+        // starts: 0, 184320, 0
+        valid_body.extend_from_slice(&0u32.to_le_bytes());
+        valid_body.extend_from_slice(&184_320u32.to_le_bytes());
+        valid_body.extend_from_slice(&0u32.to_le_bytes());
+        // ends: 184320, 368640, 0
+        valid_body.extend_from_slice(&184_320u32.to_le_bytes());
+        valid_body.extend_from_slice(&368_640u32.to_le_bytes());
+        valid_body.extend_from_slice(&0u32.to_le_bytes());
+
+        let (hash, ranges) =
+            parse_and_validate_request_parts(&valid_body, 1_000_000).expect("valid 180 KiB parts");
+        assert_eq!(hash, [0xAA; 16]);
+        assert_eq!(ranges, vec![(0, 184_320), (184_320, 368_640)]);
+
+        // Oversized range: 184321 bytes (> 180 KiB) must be rejected
+        let mut oversized_body = Vec::new();
+        oversized_body.extend_from_slice(&[0xBB; 16]);
+        oversized_body.extend_from_slice(&0u32.to_le_bytes());
+        oversized_body.extend_from_slice(&0u32.to_le_bytes());
+        oversized_body.extend_from_slice(&0u32.to_le_bytes());
+        oversized_body.extend_from_slice(&(ED2K_MAX_REQUEST_PART_LEN as u32 + 1).to_le_bytes());
+        oversized_body.extend_from_slice(&0u32.to_le_bytes());
+        oversized_body.extend_from_slice(&0u32.to_le_bytes());
+
+        assert!(
+            parse_and_validate_request_parts(&oversized_body, 10_000_000).is_none(),
+            "range > 180 KiB must be rejected"
+        );
+    }
+
+    #[test]
+    fn test_upload_controller_enforces_slots_queue_ranking_and_global_pacing() {
+        let ctrl = UploadController::new(2);
+        assert_eq!(ctrl.request_slot("p1", 2), UploadSlotDecision::Granted);
+        assert_eq!(ctrl.request_slot("p2", 2), UploadSlotDecision::Granted);
+        assert!(ctrl.has_slot("p1"));
+        assert_eq!(ctrl.request_slot("p3", 2), UploadSlotDecision::Queued(1));
+        assert_eq!(ctrl.request_slot("p4", 2), UploadSlotDecision::Queued(2));
+        assert_eq!(ctrl.request_slot("p5", 2), UploadSlotDecision::QueueFull);
+        assert!(!ctrl.has_slot("p3"));
+
+        ctrl.release_peer("p1");
+        assert!(!ctrl.has_slot("p1"));
+        assert_eq!(ctrl.request_slot("p3", 2), UploadSlotDecision::Granted);
+        assert!(ctrl.has_slot("p3"));
+
+        // Global pacer accumulates delay across multiple calls sharing the same controller
+        let shutdown = AtomicBool::new(false);
+        // 10 KiB at 200 KiB/s = 50ms per call; two consecutive calls should schedule ~100ms total
+        let t0 = Instant::now();
+        let d1 = ctrl.pace_upload(10_240, 200, &shutdown);
+        let d2 = ctrl.pace_upload(10_240, 200, &shutdown);
+        assert!(d1 >= Duration::from_millis(40));
+        assert!(d2 >= Duration::from_millis(40));
+        assert!(t0.elapsed() >= Duration::from_millis(85));
     }
 }
