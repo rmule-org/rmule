@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const OP_KADEMLIAHEADER: u8 = 0xE4;
+const OP_KADEMLIAPACKEDPROT: u8 = 0xE5;
+const MAX_KAD_DECOMPRESSED_BYTES: usize = 256 * 1024;
 const KADEMLIA2_BOOTSTRAP_REQ: u8 = 0x01;
 const KADEMLIA2_BOOTSTRAP_RES: u8 = 0x09;
 const KADEMLIA2_REQ: u8 = 0x21;
@@ -19,6 +21,27 @@ const KADEMLIA2_RES: u8 = 0x29;
 const KADEMLIA2_SEARCH_KEY_REQ: u8 = 0x33;
 const KADEMLIA2_SEARCH_SOURCE_REQ: u8 = 0x34;
 const KADEMLIA2_SEARCH_RES: u8 = 0x3B;
+
+/// Unpacks an incoming Kad2 UDP datagram (`0xE4` plain or `0xE5` zlib-compressed)
+/// into `(opcode, body)`, enforcing a 256 KiB decompression limit against zip bombs.
+pub fn decode_kad_udp_packet(raw: &[u8]) -> Option<(u8, Vec<u8>)> {
+    if raw.len() < 2 {
+        return None;
+    }
+    let op = raw[1];
+    match raw[0] {
+        OP_KADEMLIAHEADER => Some((op, raw[2..].to_vec())),
+        OP_KADEMLIAPACKEDPROT => {
+            let body = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+                &raw[2..],
+                MAX_KAD_DECOMPRESSED_BYTES,
+            )
+            .ok()?;
+            Some((op, body))
+        }
+        _ => None,
+    }
+}
 
 /// Converts a standard 16-byte MD4 digest into Kad2 `CUInt128` wire order
 /// (four 32-bit big-endian words serialized as little-endian u32s).
@@ -150,15 +173,19 @@ pub fn bootstrap_kad2(seed_nodes: &[KadNode]) -> KadBootstrapResult {
     let deadline = Instant::now() + Duration::from_millis(2400);
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
-            Ok((n, SocketAddr::V4(src)))
-                if n >= 23 && buf[0] == OP_KADEMLIAHEADER && buf[1] == KADEMLIA2_BOOTSTRAP_RES =>
-            {
+            Ok((n, SocketAddr::V4(src))) => {
+                let Some((KADEMLIA2_BOOTSTRAP_RES, body)) = decode_kad_udp_packet(&buf[..n]) else {
+                    continue;
+                };
+                if body.len() < 21 {
+                    continue;
+                }
                 responders.insert(*src.ip());
                 let mut sender_id = [0u8; 16];
-                sender_id.copy_from_slice(&buf[2..18]);
-                let sender_tcp = u16::from_le_bytes([buf[18], buf[19]]);
-                let sender_ver = buf[20];
-                let count = u16::from_le_bytes([buf[21], buf[22]]) as usize;
+                sender_id.copy_from_slice(&body[0..16]);
+                let sender_tcp = u16::from_le_bytes([body[16], body[17]]);
+                let sender_ver = body[18];
+                let count = u16::from_le_bytes([body[19], body[20]]) as usize;
 
                 by_id.insert(
                     sender_id,
@@ -174,7 +201,7 @@ pub fn bootstrap_kad2(seed_nodes: &[KadNode]) -> KadBootstrapResult {
                     },
                 );
 
-                for c in parse_kad2_contacts(&buf[23..n], count) {
+                for c in parse_kad2_contacts(&body[21..], count) {
                     by_id.entry(c.kad_id).or_insert(c);
                 }
             }
@@ -427,13 +454,16 @@ pub fn run_kad2_keyword_search<F>(
         let hop_until = Instant::now() + Duration::from_millis(650);
         while Instant::now() < hop_until && !cancel.load(Ordering::Acquire) {
             match sock.recv_from(&mut buf) {
-                Ok((n, _)) if n >= 19 && buf[0] == OP_KADEMLIAHEADER && buf[1] == KADEMLIA2_RES => {
-                    let cnt = buf[18] as usize;
-                    for c in parse_kad2_contacts(&buf[19..n], cnt) {
-                        table.entry(c.kad_id).or_insert(c);
+                Ok((n, _)) => {
+                    if let Some((KADEMLIA2_RES, body)) = decode_kad_udp_packet(&buf[..n])
+                        && body.len() >= 17
+                    {
+                        let cnt = body[16] as usize;
+                        for c in parse_kad2_contacts(&body[17..], cnt) {
+                            table.entry(c.kad_id).or_insert(c);
+                        }
                     }
                 }
-                Ok(_) => {}
                 Err(_) => break,
             }
         }
@@ -471,17 +501,18 @@ pub fn run_kad2_keyword_search<F>(
         let step = Instant::now() + Duration::from_millis(250);
         while Instant::now() < step && !cancel.load(Ordering::Acquire) {
             match sock.recv_from(&mut buf) {
-                Ok((n, _))
-                    if n >= 36 && buf[0] == OP_KADEMLIAHEADER && buf[1] == KADEMLIA2_SEARCH_RES =>
-                {
-                    let parsed = parse_kad2_search_res(&buf[2..n]);
-                    for r in parsed {
-                        if file_type == "All" || r.file_type.eq_ignore_ascii_case(file_type) {
-                            batch.push(r);
+                Ok((n, _)) => {
+                    if let Some((KADEMLIA2_SEARCH_RES, body)) = decode_kad_udp_packet(&buf[..n])
+                        && body.len() >= 34
+                    {
+                        let parsed = parse_kad2_search_res(&body);
+                        for r in parsed {
+                            if file_type == "All" || r.file_type.eq_ignore_ascii_case(file_type) {
+                                batch.push(r);
+                            }
                         }
                     }
                 }
-                Ok(_) => {}
                 Err(_) => break,
             }
         }
@@ -696,13 +727,16 @@ pub fn query_kad2_sources(
         let hop_until = Instant::now() + Duration::from_millis(400);
         while Instant::now() < hop_until && !cancel.load(Ordering::Acquire) {
             match sock.recv_from(&mut buf) {
-                Ok((n, _)) if n >= 19 && buf[0] == OP_KADEMLIAHEADER && buf[1] == KADEMLIA2_RES => {
-                    let cnt = buf[18] as usize;
-                    for c in parse_kad2_contacts(&buf[19..n], cnt) {
-                        table.entry(c.kad_id).or_insert(c);
+                Ok((n, _)) => {
+                    if let Some((KADEMLIA2_RES, body)) = decode_kad_udp_packet(&buf[..n])
+                        && body.len() >= 17
+                    {
+                        let cnt = body[16] as usize;
+                        for c in parse_kad2_contacts(&body[17..], cnt) {
+                            table.entry(c.kad_id).or_insert(c);
+                        }
                     }
                 }
-                Ok(_) => {}
                 Err(_) => break,
             }
         }
@@ -725,16 +759,17 @@ pub fn query_kad2_sources(
     let deadline = Instant::now() + Duration::from_millis(1200);
     while Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
         match sock.recv_from(&mut buf) {
-            Ok((n, _))
-                if n >= 36 && buf[0] == OP_KADEMLIAHEADER && buf[1] == KADEMLIA2_SEARCH_RES =>
-            {
-                for p in parse_kad2_source_res(&buf[2..n]) {
-                    if seen.insert(p) {
-                        peers.push(p);
+            Ok((n, _)) => {
+                if let Some((KADEMLIA2_SEARCH_RES, body)) = decode_kad_udp_packet(&buf[..n])
+                    && body.len() >= 34
+                {
+                    for p in parse_kad2_source_res(&body) {
+                        if seen.insert(p) {
+                            peers.push(p);
+                        }
                     }
                 }
             }
-            Ok(_) => {}
             Err(_) => break,
         }
     }
@@ -778,5 +813,20 @@ mod tests {
 
         let peers = parse_kad2_source_res(&body);
         assert_eq!(peers, vec![(Ipv4Addr::new(203, 0, 113, 55), 4662)]);
+
+        // 0xE5 zlib-compressed Kad2 packet unpacks cleanly to the exact same body
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&body, 6);
+        let mut packed = vec![OP_KADEMLIAPACKEDPROT, KADEMLIA2_SEARCH_RES];
+        packed.extend_from_slice(&compressed);
+        let (op, unpacked) = decode_kad_udp_packet(&packed).expect("decompress 0xE5");
+        assert_eq!(op, KADEMLIA2_SEARCH_RES);
+        assert_eq!(unpacked, body);
+        assert_eq!(
+            parse_kad2_source_res(&unpacked),
+            vec![(Ipv4Addr::new(203, 0, 113, 55), 4662)]
+        );
+
+        // Invalid/corrupted 0xE5 stream returns None safely
+        assert!(decode_kad_udp_packet(&[OP_KADEMLIAPACKEDPROT, 0x3B, 0xFF, 0x00, 0x11]).is_none());
     }
 }
