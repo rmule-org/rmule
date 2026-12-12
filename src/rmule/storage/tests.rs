@@ -411,3 +411,87 @@ fn test_finalize_preserves_existing_file_with_numeric_suffix() {
     assert_eq!(final2, incoming_dir.join("movie(2).mkv"));
     assert_eq!(std::fs::read(&final2).unwrap(), payload2);
 }
+
+#[test]
+fn test_sha1_nist_vectors_and_aich_root_verification() {
+    use crate::rmule::storage::part_store::{decode_base32_20, sha1_digest};
+
+    // FIPS 180-4 SHA-1 standard test vectors
+    assert_eq!(
+        sha1_digest(b""),
+        [
+            0xda, 0x39, 0xa3, 0xee, 0x5e, 0x6b, 0x4b, 0x0d, 0x32, 0x55, 0xbf, 0xef, 0x95, 0x60,
+            0x18, 0x90, 0xaf, 0xd8, 0x07, 0x09
+        ]
+    );
+    assert_eq!(
+        sha1_digest(b"abc"),
+        [
+            0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+            0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+        ]
+    );
+
+    // Base32 encode helper for verification
+    let to_b32 = |bytes: &[u8; 20]| -> String {
+        const ALPH: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let mut out = String::with_capacity(32);
+        let mut acc: u32 = 0;
+        let mut bits: u32 = 0;
+        for &b in bytes {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                out.push(ALPH[((acc >> bits) & 0x1F) as usize] as char);
+            }
+        }
+        out
+    };
+
+    // Multi-block file (2 blocks: 184,320 + 1,000 bytes)
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let temp_dir = tmp.path().join("temp");
+    let mut data = vec![0x33u8; 184_320];
+    data.extend_from_slice(&vec![0x77u8; 1000]);
+
+    let h_left = sha1_digest(&data[..184_320]);
+    let h_right = sha1_digest(&data[184_320..]);
+    let mut pair = [0u8; 40];
+    pair[0..20].copy_from_slice(&h_left);
+    pair[20..40].copy_from_slice(&h_right);
+    let expected_root = sha1_digest(&pair);
+    let expected_b32 = to_b32(&expected_root);
+    assert_eq!(decode_base32_20(&expected_b32), Some(expected_root));
+
+    let mut snap = RmdlSnapshot {
+        flags: 0,
+        status: DownloadStatus::Downloading,
+        priority: Priority::Normal,
+        category: 0,
+        file_size: data.len() as u64,
+        ed2k_md4: ed2k::md4_digest(&data),
+        created_at: 1000,
+        updated_at: 1000,
+        last_seen_complete: 0,
+        transferred_bytes: 0,
+        file_name: "aich_test.bin".to_string(),
+        target_dir: temp_dir.display().to_string(),
+        file_type: "Any".to_string(),
+        part_file_alias: None,
+        aich_hash: Some(expected_b32),
+        blake3_root: None,
+        ed2k_part_hashes: Vec::new(),
+        blake3_chunk_hashes: Vec::new(),
+        bitmap: TransferBitmap::new(data.len() as u64),
+        cached_peers: Vec::new(),
+        raw_tags: Vec::new(),
+    };
+    let mut store = PartStore::open(&temp_dir, &snap).expect("open store");
+    store.write_slice(0, &data, &mut snap).expect("write");
+    assert_eq!(store.verify_aich_root(&snap).expect("verify ok"), Some(true));
+
+    // Tamper with expected AICH hash -> mismatch detected
+    snap.aich_hash = Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string());
+    assert_eq!(store.verify_aich_root(&snap).expect("verify mismatch"), Some(false));
+}

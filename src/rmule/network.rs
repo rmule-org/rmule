@@ -1,5 +1,5 @@
 use crate::rmule::model::{RMuleConfig, SearchResult, SharedFile, infer_file_type};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2174,11 +2174,12 @@ pub enum UploadSlotDecision {
 #[derive(Default)]
 struct UploadQueueState {
     active_slots: HashSet<String>,
-    waiting_queue: VecDeque<String>,
+    friend_slot_peer: Option<String>,
+    waiting_queue: Vec<(String, f32)>,
 }
 
-/// Coordinates upload slots, bounded waiting queue, and global upload bandwidth pacing
-/// across all concurrent inbound P2P peer handlers.
+/// Coordinates upload slots (plus 1 dedicated Friend Slot), credit-weighted waiting queue,
+/// and global upload bandwidth pacing across all concurrent inbound P2P peer handlers.
 pub struct UploadController {
     max_slots: usize,
     queue: Mutex<UploadQueueState>,
@@ -2195,34 +2196,63 @@ impl UploadController {
     }
 
     pub fn request_slot(&self, peer_key: &str, max_queue_size: usize) -> UploadSlotDecision {
+        self.request_slot_with_priority(peer_key, max_queue_size, false, 1.0)
+    }
+
+    pub fn request_slot_with_priority(
+        &self,
+        peer_key: &str,
+        max_queue_size: usize,
+        has_friend_slot: bool,
+        credit_ratio: f32,
+    ) -> UploadSlotDecision {
         let mut st = self.queue.lock().unwrap();
-        if st.active_slots.contains(peer_key) {
+        if st.active_slots.contains(peer_key) || st.friend_slot_peer.as_deref() == Some(peer_key) {
+            return UploadSlotDecision::Granted;
+        }
+        if has_friend_slot && st.friend_slot_peer.is_none() {
+            st.waiting_queue.retain(|(k, _)| k != peer_key);
+            st.friend_slot_peer = Some(peer_key.to_string());
             return UploadSlotDecision::Granted;
         }
         if st.active_slots.len() < self.max_slots {
-            st.waiting_queue.retain(|k| k != peer_key);
+            st.waiting_queue.retain(|(k, _)| k != peer_key);
             st.active_slots.insert(peer_key.to_string());
             return UploadSlotDecision::Granted;
         }
-        if let Some(pos) = st.waiting_queue.iter().position(|k| k == peer_key) {
-            return UploadSlotDecision::Queued((pos + 1).min(u16::MAX as usize) as u16);
+        let score = credit_ratio.clamp(1.0, 10.0);
+        if let Some(entry) = st.waiting_queue.iter_mut().find(|(k, _)| k == peer_key) {
+            entry.1 = score;
+        } else {
+            if max_queue_size == 0 || st.waiting_queue.len() >= max_queue_size {
+                return UploadSlotDecision::QueueFull;
+            }
+            st.waiting_queue.push((peer_key.to_string(), score));
         }
-        if max_queue_size == 0 || st.waiting_queue.len() >= max_queue_size {
-            return UploadSlotDecision::QueueFull;
-        }
-        st.waiting_queue.push_back(peer_key.to_string());
-        let rank = st.waiting_queue.len().min(u16::MAX as usize) as u16;
+        // Higher credit multiplier ranks closer to the front (stable sort preserves FIFO ties)
+        st.waiting_queue
+            .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let rank = st
+            .waiting_queue
+            .iter()
+            .position(|(k, _)| k == peer_key)
+            .map(|p| (p + 1).min(u16::MAX as usize) as u16)
+            .unwrap_or(1);
         UploadSlotDecision::Queued(rank)
     }
 
     pub fn has_slot(&self, peer_key: &str) -> bool {
-        self.queue.lock().unwrap().active_slots.contains(peer_key)
+        let st = self.queue.lock().unwrap();
+        st.active_slots.contains(peer_key) || st.friend_slot_peer.as_deref() == Some(peer_key)
     }
 
     pub fn release_peer(&self, peer_key: &str) {
         let mut st = self.queue.lock().unwrap();
         st.active_slots.remove(peer_key);
-        st.waiting_queue.retain(|k| k != peer_key);
+        if st.friend_slot_peer.as_deref() == Some(peer_key) {
+            st.friend_slot_peer = None;
+        }
+        st.waiting_queue.retain(|(k, _)| k != peer_key);
     }
 
     /// Global upload rate limiter shared across all active upload connections.
@@ -2534,6 +2564,7 @@ pub fn handle_inbound_peer<F>(
     max_upload_kbps: u32,
     upload_queue_size: usize,
     upload_ctrl: &UploadController,
+    peer_privileges: &HashMap<[u8; 16], (bool, f32)>,
     obfuscation: ObfuscationPolicy,
     shared_files: Vec<SharedFile>,
     shutdown: &AtomicBool,
@@ -2561,6 +2592,7 @@ pub fn handle_inbound_peer<F>(
     let mut pending = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
     let mut requested_file: Option<SharedFile> = None;
+    let mut remote_user_hash: Option<[u8; 16]> = None;
     let mut uploaded_total = 0u64;
     let started = Instant::now();
     let mut last_activity = Instant::now();
@@ -2643,6 +2675,11 @@ pub fn handle_inbound_peer<F>(
                     if proto == OP_EDONKEYHEADER {
                         match op {
                             OP_HELLO => {
+                                if body.len() >= 17 && body[0] == 16 {
+                                    let mut rh = [0u8; 16];
+                                    rh.copy_from_slice(&body[1..17]);
+                                    remote_user_hash = Some(rh);
+                                }
                                 let _ = write_frame(
                                     &mut stream,
                                     &mut send_rc4,
@@ -2686,7 +2723,15 @@ pub fn handle_inbound_peer<F>(
                                 h.copy_from_slice(&body[0..16]);
                                 if let Some(sf) = shared_files.iter().find(|f| f.file_hash == h) {
                                     requested_file = Some(sf.clone());
-                                    match upload_ctrl.request_slot(peer_key, upload_queue_size) {
+                                    let (has_friend_slot, credit_ratio) = remote_user_hash
+                                        .and_then(|rh| peer_privileges.get(&rh).copied())
+                                        .unwrap_or((false, 1.0));
+                                    match upload_ctrl.request_slot_with_priority(
+                                        peer_key,
+                                        upload_queue_size,
+                                        has_friend_slot,
+                                        credit_ratio,
+                                    ) {
                                         UploadSlotDecision::Granted => {
                                             let _ = write_frame(
                                                 &mut stream,
@@ -3254,5 +3299,31 @@ mod tests {
         srv_send.apply(&mut ans);
         req_recv.apply(&mut ans);
         assert_eq!(&ans, b"OP_HELLOANSWER");
+    }
+
+    #[test]
+    fn test_upload_controller_friend_slot_and_credit_priority() {
+        let ctrl = UploadController::new(1);
+        assert_eq!(ctrl.request_slot("regular-1", 4), UploadSlotDecision::Granted);
+        // Dedicated friend slot bypasses full regular slots
+        assert_eq!(
+            ctrl.request_slot_with_priority("friend-1", 4, true, 1.0),
+            UploadSlotDecision::Granted
+        );
+        assert!(ctrl.has_slot("friend-1"));
+
+        // Queued peers are ordered by credit multiplier (high credit gets rank 1)
+        assert_eq!(
+            ctrl.request_slot_with_priority("low-credit", 4, false, 1.0),
+            UploadSlotDecision::Queued(1)
+        );
+        assert_eq!(
+            ctrl.request_slot_with_priority("high-credit", 4, false, 8.5),
+            UploadSlotDecision::Queued(1)
+        );
+        assert_eq!(
+            ctrl.request_slot_with_priority("low-credit", 4, false, 1.0),
+            UploadSlotDecision::Queued(2)
+        );
     }
 }

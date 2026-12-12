@@ -1095,11 +1095,25 @@ fn spawn_live_ed2k_session(
                                             user_hash,
                                             max_upload_kbps,
                                             upload_queue_size,
+                                            peer_privileges,
                                             obfuscation,
                                             shared_files,
                                             proxy,
                                         ) = {
                                             let st = rt_cb.state.lock().unwrap();
+                                            let mut privs: HashMap<[u8; 16], (bool, f32)> =
+                                                HashMap::new();
+                                            for c in &st.credits {
+                                                privs.insert(c.user_hash, (false, c.score_ratio()));
+                                            }
+                                            for f in &st.friends {
+                                                if f.has_friend_slot {
+                                                    let entry = privs
+                                                        .entry(f.user_hash)
+                                                        .or_insert((false, 1.0));
+                                                    entry.0 = true;
+                                                }
+                                            }
                                             (
                                                 st.is_peer_ip_blocked(requester_ip),
                                                 st.config.nick.clone(),
@@ -1107,6 +1121,7 @@ fn spawn_live_ed2k_session(
                                                 st.identity.as_ref().map(|i| i.user_hash),
                                                 st.config.max_upload_kbps,
                                                 st.config.upload_queue_size as usize,
+                                                privs,
                                                 network::ObfuscationPolicy {
                                                     supported: st.config.obfuscation_supported,
                                                     requested: st.config.obfuscation_requested,
@@ -1142,6 +1157,7 @@ fn spawn_live_ed2k_session(
                                             max_upload_kbps,
                                             upload_queue_size,
                                             &rt_cb.upload_ctrl,
+                                            &peer_privileges,
                                             obfuscation,
                                             shared_files,
                                             &rt_cb.shutdown,
@@ -1520,16 +1536,28 @@ fn spawn_inbound_p2p_listener(rt: Arc<DaemonRuntime>) {
                             user_hash,
                             max_upload_kbps,
                             upload_queue_size,
+                            peer_privileges,
                             obfuscation,
                             shared_files,
                         ) = {
                             let st = rt_peer.state.lock().unwrap();
+                            let mut privs: HashMap<[u8; 16], (bool, f32)> = HashMap::new();
+                            for c in &st.credits {
+                                privs.insert(c.user_hash, (false, c.score_ratio()));
+                            }
+                            for f in &st.friends {
+                                if f.has_friend_slot {
+                                    let entry = privs.entry(f.user_hash).or_insert((false, 1.0));
+                                    entry.0 = true;
+                                }
+                            }
                             (
                                 st.config.nick.clone(),
                                 st.config.tcp_port,
                                 st.identity.as_ref().map(|i| i.user_hash),
                                 st.config.max_upload_kbps,
                                 st.config.upload_queue_size as usize,
+                                privs,
                                 network::ObfuscationPolicy {
                                     supported: st.config.obfuscation_supported,
                                     requested: st.config.obfuscation_requested,
@@ -1547,6 +1575,7 @@ fn spawn_inbound_p2p_listener(rt: Arc<DaemonRuntime>) {
                             max_upload_kbps,
                             upload_queue_size,
                             &rt_peer.upload_ctrl,
+                            &peer_privileges,
                             obfuscation,
                             shared_files,
                             &rt_peer.shutdown,
@@ -2064,6 +2093,22 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                         Ok(false) => all_ok = false,
                         Err(_) => all_ok = false,
                     }
+                }
+            }
+
+            if all_ok
+                && let Ok(Some(false)) = store.verify_aich_root(&snap)
+            {
+                all_ok = false;
+                if let Ok(mut st) = rt.state.lock() {
+                    st.push_log(
+                        LogLevel::Warning,
+                        "AICH",
+                        format!(
+                            "AICH SHA-1 root hash mismatch on {}; refusing to finalize corrupt file.",
+                            file_name
+                        ),
+                    );
                 }
             }
 
