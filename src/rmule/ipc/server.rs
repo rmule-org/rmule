@@ -19,10 +19,11 @@ use crate::rmule::model::{
 };
 use crate::rmule::network;
 use crate::rmule::storage::bitmap::TransferBitmap;
+use crate::rmule::storage::daemon_state;
 use crate::rmule::storage::part_store::PartStore;
 use crate::rmule::storage::platform;
 use crate::rmule::storage::rmdf::{RmdlSnapshot, load_rmdl_directory, save_rmdl_atomic};
-use serde::{Deserialize, Serialize};
+use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -32,25 +33,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const PERSISTED_STATE_FILE: &str = "rmule_state.json";
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct PersistedDaemonState {
-    version: u32,
-    identity: Option<ClientIdentity>,
-    categories: Vec<DownloadCategory>,
-    servers: Vec<ServerEntry>,
-    shared_files: Vec<SharedFile>,
-    aich_hashsets: Vec<AichHashSetEntry>,
-    kad_nodes: Vec<KadNode>,
-    credits: Vec<ClientCredit>,
-    cancelled_hashes: Vec<[u8; 16]>,
-    friends: Vec<FriendEntry>,
-    shared_dirs: Vec<String>,
-    server_urls: Vec<String>,
-    ip_filter_rules: Vec<IpFilterRule>,
-}
+const IDENTITY_FILE: &str = "identity.cbor";
+const SERVERS_FILE: &str = "server.cbor";
+const SHARED_FILES_FILE: &str = "shared_files.cbor";
+const AICH_HASHSETS_FILE: &str = "aich_hashsets.cbor";
+const KAD_NODES_FILE: &str = "nodes.cbor";
+const CREDITS_FILE: &str = "clients.cbor";
+const CANCELLED_HASHES_FILE: &str = "cancelled.cbor";
+const FRIENDS_FILE: &str = "friends.cbor";
+const SHARED_DIRS_FILE: &str = "shareddir.cbor";
+const SERVER_URLS_FILE: &str = "addresses.cbor";
+const IP_FILTER_RULES_FILE: &str = "ipfilter.cbor";
 
 pub struct DaemonState {
     pub started_at: Instant,
@@ -232,12 +225,17 @@ impl DaemonState {
         if let Some(ident) = data.identity {
             self.identity = Some(ident);
         }
+        let mut categories_changed = false;
         for cat in data.categories {
             if !self.categories.iter().any(|c| c.id == cat.id) {
                 self.categories.push(cat);
+                categories_changed = true;
             }
         }
         self.categories.sort_by_key(|c| c.id);
+        if categories_changed {
+            self.persist_config_best_effort();
+        }
 
         let mut existing_srv: HashSet<(Ipv4Addr, u16)> =
             self.servers.iter().map(|s| (s.ip, s.port)).collect();
@@ -409,47 +407,46 @@ impl DaemonState {
     pub fn persist_config_best_effort(&self) {
         let _ = fs::create_dir_all(&self.config_dir);
         let toml_path = self.config_dir.join("rmule.toml");
-        let _ = rmule_config::save_rmule_toml_atomic(&toml_path, &self.config);
+        let mut config = self.config.clone();
+        config.download_categories = self.categories.clone();
+        let _ = rmule_config::save_rmule_toml_atomic(&toml_path, &config);
     }
 
     pub fn load_persisted_state_best_effort(&mut self) {
-        let path = self.config_dir.join(PERSISTED_STATE_FILE);
-        let Ok(text) = fs::read_to_string(&path) else {
-            return;
-        };
-        let Ok(mut saved) = serde_json::from_str::<PersistedDaemonState>(&text) else {
-            self.push_log(
-                LogLevel::Warning,
-                "State",
-                format!("Ignoring corrupted state file {}", path.display()),
-            );
-            return;
-        };
-        if saved.identity.is_some() {
-            self.identity = saved.identity;
-        }
-        if !saved.categories.is_empty() {
-            self.categories = saved.categories;
-        }
-        if !saved.servers.is_empty() {
-            for s in &mut saved.servers {
-                s.connected = false;
+        self.identity = self.load_state_file(IDENTITY_FILE).unwrap_or(None);
+        if let Some(mut servers) = self.load_state_file::<Vec<ServerEntry>>(SERVERS_FILE) {
+            for server in &mut servers {
+                server.connected = false;
             }
-            self.servers = saved.servers;
+            self.servers = servers;
         }
-        self.shared_files = saved.shared_files;
-        self.aich_hashsets = saved.aich_hashsets;
-        if !saved.kad_nodes.is_empty() {
-            self.kad_nodes = saved.kad_nodes;
+        if let Some(value) = self.load_state_file(SHARED_FILES_FILE) {
+            self.shared_files = value;
         }
-        self.credits = saved.credits;
-        self.cancelled_hashes = saved.cancelled_hashes;
-        self.friends = saved.friends;
-        self.shared_dirs = saved.shared_dirs;
-        if !saved.server_urls.is_empty() {
-            self.server_urls = saved.server_urls;
+        if let Some(value) = self.load_state_file(AICH_HASHSETS_FILE) {
+            self.aich_hashsets = value;
         }
-        self.ip_filter_rules = saved.ip_filter_rules;
+        if let Some(value) = self.load_state_file(KAD_NODES_FILE) {
+            self.kad_nodes = value;
+        }
+        if let Some(value) = self.load_state_file(CREDITS_FILE) {
+            self.credits = value;
+        }
+        if let Some(value) = self.load_state_file(CANCELLED_HASHES_FILE) {
+            self.cancelled_hashes = value;
+        }
+        if let Some(value) = self.load_state_file(FRIENDS_FILE) {
+            self.friends = value;
+        }
+        if let Some(value) = self.load_state_file(SHARED_DIRS_FILE) {
+            self.shared_dirs = value;
+        }
+        if let Some(value) = self.load_state_file(SERVER_URLS_FILE) {
+            self.server_urls = value;
+        }
+        if let Some(value) = self.load_state_file(IP_FILTER_RULES_FILE) {
+            self.ip_filter_rules = value;
+        }
 
         // Ensure next_id stays strictly above every restored ID
         let max_id = self
@@ -477,39 +474,75 @@ impl DaemonState {
         );
     }
 
-    pub fn persist_state_best_effort(&self) {
-        let _ = fs::create_dir_all(&self.config_dir);
-        let dest = self.config_dir.join(PERSISTED_STATE_FILE);
-        let tmp = self.config_dir.join(format!("{PERSISTED_STATE_FILE}.tmp"));
-        let payload = PersistedDaemonState {
-            version: 1,
-            identity: self.identity.clone(),
-            categories: self.categories.clone(),
-            servers: self.servers.clone(),
-            shared_files: self.shared_files.clone(),
-            aich_hashsets: self.aich_hashsets.clone(),
-            kad_nodes: self.kad_nodes.clone(),
-            credits: self.credits.clone(),
-            cancelled_hashes: self.cancelled_hashes.clone(),
-            friends: self.friends.clone(),
-            shared_dirs: self.shared_dirs.clone(),
-            server_urls: self.server_urls.clone(),
-            ip_filter_rules: self.ip_filter_rules.clone(),
-        };
-        let Ok(json) = serde_json::to_vec(&payload) else {
-            return;
-        };
-        if let Ok(mut f) = fs::File::create(&tmp)
-            && f.write_all(&json).is_ok()
-            && platform::sync_file_durable(&f).is_ok()
-        {
-            drop(f);
-            if platform::atomic_replace(&tmp, &dest).is_err() {
-                let _ = fs::remove_file(&tmp);
+    fn load_state_file<T: DeserializeOwned>(&mut self, name: &str) -> Option<T> {
+        match daemon_state::load(&self.config_dir.join(name)) {
+            Ok(value) => value,
+            Err(err) => {
+                self.push_log(
+                    LogLevel::Warning,
+                    "State",
+                    format!("Could not load {name}: {err}"),
+                );
+                None
             }
-        } else {
-            let _ = fs::remove_file(&tmp);
         }
+    }
+
+    fn persist_state_file(&mut self, name: &str, result: io::Result<()>) {
+        if let Err(err) = result {
+            self.push_log(
+                LogLevel::Warning,
+                "State",
+                format!("Could not save {name}: {err}"),
+            );
+        }
+    }
+
+    pub fn persist_state_best_effort(&mut self) {
+        self.persist_state_file(
+            IDENTITY_FILE,
+            daemon_state::save(&self.config_dir.join(IDENTITY_FILE), &self.identity),
+        );
+        self.persist_state_file(
+            SERVERS_FILE,
+            daemon_state::save(&self.config_dir.join(SERVERS_FILE), &self.servers),
+        );
+        self.persist_state_file(
+            SHARED_FILES_FILE,
+            daemon_state::save(&self.config_dir.join(SHARED_FILES_FILE), &self.shared_files),
+        );
+        self.persist_state_file(
+            AICH_HASHSETS_FILE,
+            daemon_state::save(&self.config_dir.join(AICH_HASHSETS_FILE), &self.aich_hashsets),
+        );
+        self.persist_state_file(
+            KAD_NODES_FILE,
+            daemon_state::save(&self.config_dir.join(KAD_NODES_FILE), &self.kad_nodes),
+        );
+        self.persist_state_file(
+            CREDITS_FILE,
+            daemon_state::save(&self.config_dir.join(CREDITS_FILE), &self.credits),
+        );
+        self.persist_state_file(
+            CANCELLED_HASHES_FILE,
+            daemon_state::save(&self.config_dir.join(CANCELLED_HASHES_FILE), &self.cancelled_hashes),
+        );
+        self.persist_state_file(
+            FRIENDS_FILE,
+            daemon_state::save(&self.config_dir.join(FRIENDS_FILE), &self.friends),
+        );
+        self.persist_state_file(
+            SHARED_DIRS_FILE,
+            daemon_state::save(&self.config_dir.join(SHARED_DIRS_FILE), &self.shared_dirs),
+        );
+        self.persist_state_file(
+            SERVER_URLS_FILE,
+            daemon_state::save(&self.config_dir.join(SERVER_URLS_FILE), &self.server_urls),
+        );
+        self.persist_state_file(
+            IP_FILTER_RULES_FILE,
+            daemon_state::save(&self.config_dir.join(IP_FILTER_RULES_FILE), &self.ip_filter_rules),
+        );
     }
 }
 

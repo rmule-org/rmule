@@ -1,4 +1,5 @@
 use crate::rmule::model::{DownloadCategory, IpFilterRule, Priority, RMuleConfig};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
@@ -8,14 +9,39 @@ pub fn default_rmule_dir() -> PathBuf {
     crate::rmule::storage::platform::default_rmule_config_dir()
 }
 
+#[derive(Deserialize)]
+struct TomlConfig {
+    #[serde(flatten)]
+    config: RMuleConfig,
+    #[serde(default)]
+    categories: Vec<DownloadCategory>,
+}
+
+#[derive(Serialize)]
+struct TomlConfigRef<'a> {
+    #[serde(flatten)]
+    config: &'a RMuleConfig,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    categories: &'a Vec<DownloadCategory>,
+}
+
 /// Parses native rMule TOML configuration (`rmule.toml`).
 pub fn parse_rmule_toml(text: &str) -> Result<RMuleConfig, toml::de::Error> {
-    toml::from_str(text)
+    let TomlConfig {
+        mut config,
+        categories,
+    } = toml::from_str(text)?;
+    config.download_categories = categories;
+    Ok(config)
 }
 
 /// Serializes `RMuleConfig` into human-readable native TOML (`rmule.toml`).
 pub fn format_rmule_toml(cfg: &RMuleConfig) -> String {
-    toml::to_string_pretty(cfg).unwrap_or_default()
+    toml::to_string_pretty(&TomlConfigRef {
+        config: cfg,
+        categories: &cfg.download_categories,
+    })
+    .unwrap_or_default()
 }
 
 /// Persists `rmule.toml` atomically with owner-only (`0600` on Unix) permissions.
@@ -375,11 +401,13 @@ fn parse_padded_ipv4(s: &str) -> Result<Ipv4Addr, ()> {
 
 /// Extracts `[Cat1]..[CatN]` download categories from an `amule.conf` / `rmule.conf` config.
 pub fn extract_categories(cfg: &RMuleConfig) -> Vec<DownloadCategory> {
-    let mut cats = Vec::new();
+    let mut cats = cfg.download_categories.clone();
+    cats.retain(|cat| cat.id != 0);
     for (section, kvs) in &cfg.extra_sections {
         if let Some(num_s) = section.strip_prefix("Cat")
             && let Ok(id) = num_s.parse::<u32>()
             && id > 0
+            && !cats.iter().any(|cat| cat.id == id)
         {
             let title = kvs
                 .get("Title")
@@ -403,6 +431,7 @@ pub fn extract_categories(cfg: &RMuleConfig) -> Vec<DownloadCategory> {
         }
     }
     cats.sort_by_key(|c| c.id);
+    cats.dedup_by_key(|c| c.id);
     cats
 }
 
@@ -416,6 +445,31 @@ fn parse_bool(val: &str) -> bool {
 #[cfg(test)]
 mod atomic_config_tests {
     use super::*;
+
+    #[test]
+    fn test_native_categories_round_trip_without_changing_config_rpc() {
+        let text = r#"
+            [[categories]]
+            id = 1
+            title = "Movies"
+            incoming_dir = "movies"
+            comment = ""
+            priority = "Normal"
+        "#;
+        let cfg = parse_rmule_toml(text).expect("read native categories");
+        let categories = extract_categories(&cfg);
+        assert_eq!(categories.len(), 1);
+        assert_eq!(categories[0].title, "Movies");
+
+        let encoded = format_rmule_toml(&cfg);
+        assert!(encoded.contains("[[categories]]"));
+        let decoded = parse_rmule_toml(&encoded).expect("read written native categories");
+        assert_eq!(extract_categories(&decoded)[0].incoming_dir, "movies");
+
+        let rpc = serde_json::to_value(&cfg).expect("serialize config for RPC");
+        assert!(rpc.get("categories").is_none());
+        assert!(rpc.get("download_categories").is_none());
+    }
 
     #[test]
     fn test_save_rmule_toml_atomic_permissions_and_roundtrip() {

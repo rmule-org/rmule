@@ -454,7 +454,10 @@ fn test_daemon_persists_servers_friends_cancelled_and_kad_across_restart() {
         let _ = handle.join();
     }
 
-    assert!(config_dir.join("rmule_state.json").is_file());
+    for file in ["server.cbor", "friends.cbor", "cancelled.cbor"] {
+        assert!(config_dir.join(file).is_file());
+    }
+    assert!(!config_dir.join("rmule_state.json").exists());
 
     // 2. Start daemon #2 on the same config_dir and verify everything survived
     {
@@ -1015,4 +1018,31 @@ fn test_remote_rpc_redacts_passwords_and_blocks_host_paths() {
     let local = IpcClient::new(endpoint);
     local.call(RpcRequest::Shutdown).expect("shutdown");
     let _ = handle.join();
+}
+
+#[test]
+fn test_daemon_cbor_state_loads_independently_and_ignores_json() {
+    use super::server::DaemonState;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let dir = tmp.path().to_path_buf();
+    let mut state = DaemonState::new(dir.clone());
+    state.cancelled_hashes.push([0x7b; 16]);
+    state.persist_state_best_effort();
+
+    std::fs::write(dir.join("nodes.cbor"), b"corrupt").expect("corrupt nodes");
+    std::fs::write(
+        dir.join("rmule_state.json"),
+        serde_json::to_vec(&serde_json::json!({"cancelled_hashes": vec![[0x15; 16]]}))
+            .expect("encode legacy snapshot"),
+    )
+    .expect("write legacy snapshot");
+
+    let state = DaemonState::new(dir.clone());
+    assert_eq!(state.cancelled_hashes, [[0x7b; 16]]);
+    assert!(!state.kad_nodes.is_empty());
+    assert!(state.logs.iter().any(|log| log.message.contains("nodes.cbor")));
+
+    std::fs::remove_file(dir.join("cancelled.cbor")).expect("remove native snapshot");
+    assert!(DaemonState::new(dir).cancelled_hashes.is_empty());
 }
