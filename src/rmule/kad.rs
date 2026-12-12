@@ -17,6 +17,7 @@ const KADEMLIA2_BOOTSTRAP_RES: u8 = 0x09;
 const KADEMLIA2_REQ: u8 = 0x21;
 const KADEMLIA2_RES: u8 = 0x29;
 const KADEMLIA2_SEARCH_KEY_REQ: u8 = 0x33;
+const KADEMLIA2_SEARCH_SOURCE_REQ: u8 = 0x34;
 const KADEMLIA2_SEARCH_RES: u8 = 0x3B;
 
 /// Converts a standard 16-byte MD4 digest into Kad2 `CUInt128` wire order
@@ -498,4 +499,284 @@ pub fn run_kad2_keyword_search<F>(
         format!("Kad2 search complete ({} DHT nodes explored).", table.len()),
         Vec::new(),
     );
+}
+
+/// Builds a `KADEMLIA2_SEARCH_SOURCE_REQ` (0xE4, 0x34) packet for `file_hash` and `file_size`.
+/// Wire layout: `[0xE4][0x34][target_kad_id: 16B][start_pos: u16 LE = 0][file_size: u64 LE]`.
+pub fn build_kad2_search_source_req(file_hash: &[u8; 16], file_size: u64) -> Vec<u8> {
+    let target = kad_id_from_md4(file_hash);
+    let mut pkt = Vec::with_capacity(28);
+    pkt.push(OP_KADEMLIAHEADER);
+    pkt.push(KADEMLIA2_SEARCH_SOURCE_REQ);
+    pkt.extend_from_slice(&target);
+    pkt.extend_from_slice(&0u16.to_le_bytes());
+    pkt.extend_from_slice(&file_size.to_le_bytes());
+    pkt
+}
+
+/// Parses a `KADEMLIA2_SEARCH_RES` (0x3B) payload returned for a file source query,
+/// extracting `(Ipv4Addr, tcp_port)` from `TAG_SOURCEIP` (0xFE) and `TAG_SOURCEPORT` (0xFD).
+pub fn parse_kad2_source_res(body: &[u8]) -> Vec<(Ipv4Addr, u16)> {
+    let mut out = Vec::new();
+    if body.len() < 34 {
+        return out;
+    }
+    let count = u16::from_le_bytes([body[32], body[33]]) as usize;
+    let mut pos = 34usize;
+
+    for _ in 0..count.min(256) {
+        if pos + 17 > body.len() {
+            break;
+        }
+        pos += 16; // source_id
+        let tag_count = body[pos] as usize;
+        pos += 1;
+
+        let mut source_ip: Option<Ipv4Addr> = None;
+        let mut source_port: u16 = 0;
+
+        for _ in 0..tag_count {
+            if pos + 3 > body.len() {
+                return out;
+            }
+            let ttype = body[pos];
+            pos += 1;
+            let name_len = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
+            pos += 2;
+            if pos + name_len > body.len() {
+                return out;
+            }
+            let tid = if name_len == 1 { Some(body[pos]) } else { None };
+            pos += name_len;
+
+            let mut u_val: Option<u64> = None;
+            match ttype {
+                0x02 => {
+                    if pos + 2 > body.len() {
+                        return out;
+                    }
+                    let slen = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
+                    pos += 2;
+                    if pos + slen > body.len() {
+                        return out;
+                    }
+                    pos += slen;
+                }
+                0x03 => {
+                    if pos + 4 > body.len() {
+                        return out;
+                    }
+                    u_val = Some(u64::from(u32::from_le_bytes([
+                        body[pos],
+                        body[pos + 1],
+                        body[pos + 2],
+                        body[pos + 3],
+                    ])));
+                    pos += 4;
+                }
+                0x04 => {
+                    if pos + 4 > body.len() {
+                        return out;
+                    }
+                    pos += 4;
+                }
+                0x08 => {
+                    if pos + 2 > body.len() {
+                        return out;
+                    }
+                    u_val = Some(u64::from(u16::from_le_bytes([body[pos], body[pos + 1]])));
+                    pos += 2;
+                }
+                0x09 => {
+                    if pos + 1 > body.len() {
+                        return out;
+                    }
+                    u_val = Some(u64::from(body[pos]));
+                    pos += 1;
+                }
+                0x0B => {
+                    if pos + 8 > body.len() {
+                        return out;
+                    }
+                    u_val = Some(u64::from_le_bytes([
+                        body[pos],
+                        body[pos + 1],
+                        body[pos + 2],
+                        body[pos + 3],
+                        body[pos + 4],
+                        body[pos + 5],
+                        body[pos + 6],
+                        body[pos + 7],
+                    ]));
+                    pos += 8;
+                }
+                _ => return out,
+            }
+
+            match tid {
+                Some(0xFE) => {
+                    if let Some(v) = u_val {
+                        source_ip = Some(ip_from_kad_u32(v as u32));
+                    }
+                }
+                Some(0xFD) => {
+                    if let Some(v) = u_val {
+                        source_port = v as u16;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(ip) = source_ip
+            && source_port > 0
+            && !ip.is_unspecified()
+            && !ip.is_loopback()
+        {
+            out.push((ip, source_port));
+        }
+    }
+    out
+}
+
+/// Queries the Kademlia2 DHT for download sources of `file_hash` (`file_size`)
+/// using iterative XOR routing followed by `KADEMLIA2_SEARCH_SOURCE_REQ` (0x34).
+pub fn query_kad2_sources(
+    seed_nodes: &[KadNode],
+    file_hash: &[u8; 16],
+    file_size: u64,
+    cancel: &AtomicBool,
+) -> Vec<(Ipv4Addr, u16)> {
+    if seed_nodes.is_empty() || cancel.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
+        return Vec::new();
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+
+    let target = kad_id_from_md4(file_hash);
+    let mut table: HashMap<[u8; 16], KadNode> = HashMap::new();
+    for n in seed_nodes {
+        table.insert(n.kad_id, n.clone());
+    }
+    let mut queried: HashSet<[u8; 16]> = HashSet::new();
+    let mut buf = [0u8; 65535];
+
+    // 3 fast routing hops converging on the file hash's XOR bucket
+    for _ in 0..3 {
+        if cancel.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut closest: Vec<KadNode> = table.values().cloned().collect();
+        closest.sort_by_key(|n| kad_xor_distance(&n.kad_id, &target));
+
+        let mut sent = 0usize;
+        for node in closest {
+            if queried.contains(&node.kad_id) || node.udp_port == 0 {
+                continue;
+            }
+            queried.insert(node.kad_id);
+            let mut pkt = Vec::with_capacity(35);
+            pkt.push(OP_KADEMLIAHEADER);
+            pkt.push(KADEMLIA2_REQ);
+            pkt.push(0x02); // FIND_VALUE (2 contacts)
+            pkt.extend_from_slice(&target);
+            pkt.extend_from_slice(&node.kad_id);
+            let _ = sock.send_to(
+                &pkt,
+                SocketAddr::V4(SocketAddrV4::new(node.ip, node.udp_port)),
+            );
+            sent += 1;
+            if sent >= 8 {
+                break;
+            }
+        }
+
+        let hop_until = Instant::now() + Duration::from_millis(400);
+        while Instant::now() < hop_until && !cancel.load(Ordering::Acquire) {
+            match sock.recv_from(&mut buf) {
+                Ok((n, _)) if n >= 19 && buf[0] == OP_KADEMLIAHEADER && buf[1] == KADEMLIA2_RES => {
+                    let cnt = buf[18] as usize;
+                    for c in parse_kad2_contacts(&buf[19..n], cnt) {
+                        table.entry(c.kad_id).or_insert(c);
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    let mut closest: Vec<KadNode> = table.values().cloned().collect();
+    closest.sort_by_key(|n| kad_xor_distance(&n.kad_id, &target));
+    let req_pkt = build_kad2_search_source_req(file_hash, file_size);
+    for node in closest.iter().take(12) {
+        if node.udp_port > 0 {
+            let _ = sock.send_to(
+                &req_pkt,
+                SocketAddr::V4(SocketAddrV4::new(node.ip, node.udp_port)),
+            );
+        }
+    }
+
+    let mut peers = Vec::new();
+    let mut seen: HashSet<(Ipv4Addr, u16)> = HashSet::new();
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
+        match sock.recv_from(&mut buf) {
+            Ok((n, _))
+                if n >= 36 && buf[0] == OP_KADEMLIAHEADER && buf[1] == KADEMLIA2_SEARCH_RES =>
+            {
+                for p in parse_kad2_source_res(&buf[2..n]) {
+                    if seen.insert(p) {
+                        peers.push(p);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    peers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_kad2_search_source_req_and_res_parsing() {
+        let file_hash = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54,
+            0x32, 0x10,
+        ];
+        let req = build_kad2_search_source_req(&file_hash, 12_345_678);
+        assert_eq!(req.len(), 28);
+        assert_eq!(req[0], 0xE4);
+        assert_eq!(req[1], 0x34);
+        assert_eq!(&req[2..18], &kad_id_from_md4(&file_hash));
+        assert_eq!(&req[18..20], &0u16.to_le_bytes());
+        assert_eq!(&req[20..28], &12_345_678u64.to_le_bytes());
+
+        // Real KADEMLIA2_SEARCH_RES wire body with 1 source: 203.0.113.55:4662
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0xAA; 16]); // sender_id
+        body.extend_from_slice(&kad_id_from_md4(&file_hash)); // target_id
+        body.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+        body.extend_from_slice(&[0xBB; 16]); // source_id
+        body.push(3); // tag_count = 3
+        // TAG_SOURCETYPE (0xFF, u8 = 1)
+        body.extend_from_slice(&[0x09, 0x01, 0x00, 0xFF, 0x01]);
+        // TAG_SOURCEIP (0xFE, u32 LE where MSB=203, ..., LSB=55)
+        let ip_kad = u32::from_be_bytes([203, 0, 113, 55]);
+        body.extend_from_slice(&[0x03, 0x01, 0x00, 0xFE]);
+        body.extend_from_slice(&ip_kad.to_le_bytes());
+        // TAG_SOURCEPORT (0xFD, u16 LE = 4662)
+        body.extend_from_slice(&[0x08, 0x01, 0x00, 0xFD]);
+        body.extend_from_slice(&4662u16.to_le_bytes());
+
+        let peers = parse_kad2_source_res(&body);
+        assert_eq!(peers, vec![(Ipv4Addr::new(203, 0, 113, 55), 4662)]);
+    }
 }
