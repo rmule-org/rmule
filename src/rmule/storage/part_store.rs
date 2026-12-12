@@ -242,6 +242,54 @@ impl PartStore {
         }
     }
 
+    /// Computes the eMule/aMule AICH SHA-1 Merkle root over 180 KiB (184,320-byte) blocks.
+    pub fn compute_aich_root_sha1(&mut self, file_size: u64) -> RmdfResult<[u8; 20]> {
+        self.flush_data_only()?;
+        const AICH_BLOCK_SIZE: u64 = 184_320;
+        if file_size == 0 {
+            return Ok(sha1_digest(&[]));
+        }
+        let mut level: Vec<[u8; 20]> = Vec::new();
+        let mut offset = 0u64;
+        let mut buf = vec![0u8; AICH_BLOCK_SIZE as usize];
+        while offset < file_size {
+            let len = (file_size - offset).min(AICH_BLOCK_SIZE) as usize;
+            platform::read_exact_or_zero_at(&self.file, offset, &mut buf[..len])?;
+            level.push(sha1_digest(&buf[..len]));
+            offset += len as u64;
+        }
+        while level.len() > 1 {
+            let mut next = Vec::with_capacity(level.len().div_ceil(2));
+            let mut i = 0;
+            while i < level.len() {
+                if i + 1 < level.len() {
+                    let mut pair = [0u8; 40];
+                    pair[0..20].copy_from_slice(&level[i]);
+                    pair[20..40].copy_from_slice(&level[i + 1]);
+                    next.push(sha1_digest(&pair));
+                } else {
+                    next.push(level[i]);
+                }
+                i += 2;
+            }
+            level = next;
+        }
+        Ok(level[0])
+    }
+
+    /// Verifies `snap.aich_hash` (Base32-encoded 20-byte SHA-1 AICH master root) if present.
+    /// Returns `Ok(None)` when no AICH hash is set, `Ok(Some(true))` on match, `Ok(Some(false))` on mismatch.
+    pub fn verify_aich_root(&mut self, snap: &RmdlSnapshot) -> RmdfResult<Option<bool>> {
+        let Some(ref expected_b32) = snap.aich_hash else {
+            return Ok(None);
+        };
+        let Some(expected) = decode_base32_20(expected_b32) else {
+            return Ok(None);
+        };
+        let actual = self.compute_aich_root_sha1(snap.file_size)?;
+        Ok(Some(actual == expected))
+    }
+
     /// Crash-tail recovery: scans non-verified chunks on `.rmpart` and rescues any chunk
     /// whose bytes were already flushed to disk before an abrupt power loss.
     pub fn rescue_completed_chunks(&mut self, snap: &mut RmdlSnapshot) -> RmdfResult<usize> {
@@ -491,4 +539,97 @@ pub(crate) fn sanitize_file_name(name: &str) -> String {
     }
 
     safe
+}
+
+/// Pure-Rust FIPS 180-4 SHA-1 digest (used for AICH 180 KiB Merkle tree verification).
+pub fn sha1_digest(input: &[u8]) -> [u8; 20] {
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            let off = i * 4;
+            w[i] = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+/// Decodes a 32-character RFC 4648 Base32 AICH master hash into 20 bytes.
+pub fn decode_base32_20(s: &str) -> Option<[u8; 20]> {
+    let clean: String = s
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '=')
+        .collect();
+    if clean.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 20];
+    let mut acc: u32 = 0;
+    let mut bits: u32 = 0;
+    let mut idx = 0usize;
+    for b in clean.bytes() {
+        let val = match b.to_ascii_uppercase() {
+            b'A'..=b'Z' => (b.to_ascii_uppercase() - b'A') as u32,
+            b'2'..=b'7' => (b - b'2' + 26) as u32,
+            _ => return None,
+        };
+        acc = (acc << 5) | val;
+        bits += 5;
+        if bits >= 8 {
+            bits -= 8;
+            if idx < 20 {
+                out[idx] = ((acc >> bits) & 0xFF) as u8;
+                idx += 1;
+            }
+        }
+    }
+    if idx == 20 { Some(out) } else { None }
 }
