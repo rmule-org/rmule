@@ -880,7 +880,7 @@ fn parse_one_search_entry(
                     body[pos + 3],
                 ]) as usize;
                 pos += 4;
-                if pos + blen > body.len() {
+                if blen > body.len() - pos {
                     return None;
                 }
                 pos += blen;
@@ -1473,6 +1473,10 @@ fn build_peer_hello(nick: &str, client_port: u16, user_hash_override: Option<[u8
     frame_packet(OP_EDONKEYHEADER, OP_HELLO, &body)
 }
 
+fn received_part_len(start: u64, end: u64, payload_len: usize) -> usize {
+    end.saturating_sub(start).min(payload_len as u64) as usize
+}
+
 fn build_request_parts(file_hash: &[u8; 16], ranges: &[(u64, u64)], use_i64: bool) -> Vec<u8> {
     let mut starts = [0u64; 3];
     let mut ends = [0u64; 3];
@@ -1674,8 +1678,7 @@ where
                                     body[20], body[21], body[22], body[23],
                                 ]));
                                 let payload = &body[24..];
-                                let expected_len = end.saturating_sub(start) as usize;
-                                let write_len = payload.len().min(expected_len);
+                                let write_len = received_part_len(start, end, payload.len());
                                 if write_len > 0 && start + write_len as u64 <= snap.file_size {
                                     let _ = store.write_slice(start, &payload[..write_len], snap);
                                     total_downloaded += write_len as u64;
@@ -1704,8 +1707,7 @@ where
                                     body[30], body[31],
                                 ]);
                                 let payload = &body[32..];
-                                let expected_len = end.saturating_sub(start) as usize;
-                                let write_len = payload.len().min(expected_len);
+                                let write_len = received_part_len(start, end, payload.len());
                                 if write_len > 0 && start + write_len as u64 <= snap.file_size {
                                     let _ = store.write_slice(start, &payload[..write_len], snap);
                                     total_downloaded += write_len as u64;
@@ -2031,8 +2033,7 @@ where
                                         body[20], body[21], body[22], body[23],
                                     ]));
                                     let payload = &body[24..];
-                                    let expected_len = end.saturating_sub(start) as usize;
-                                    let write_len = payload.len().min(expected_len);
+                                    let write_len = received_part_len(start, end, payload.len());
                                     let write_end = start.saturating_add(write_len as u64);
                                     if write_len > 0
                                         && write_end <= file_size
@@ -2078,8 +2079,7 @@ where
                                         body[29], body[30], body[31],
                                     ]);
                                     let payload = &body[32..];
-                                    let expected_len = end.saturating_sub(start) as usize;
-                                    let write_len = payload.len().min(expected_len);
+                                    let write_len = received_part_len(start, end, payload.len());
                                     let write_end = start.saturating_add(write_len as u64);
                                     if write_len > 0
                                         && write_end <= file_size
@@ -2996,7 +2996,7 @@ pub fn handle_inbound_peer<F>(
                                     for (start, end) in ranges {
                                         let mut cur = start;
                                         while cur < end && !shutdown.load(Ordering::Acquire) {
-                                            let chunk_len = ((end - cur) as usize).min(10_240);
+                                            let chunk_len = (end - cur).min(10_240) as usize;
                                             let mut chunk = vec![0u8; chunk_len];
                                             if crate::rmule::storage::platform::read_exact_or_zero_at(
                                                 &file,
@@ -3066,7 +3066,7 @@ pub fn handle_inbound_peer<F>(
                             for (start, end) in ranges {
                                 let mut cur = start;
                                 while cur < end && !shutdown.load(Ordering::Acquire) {
-                                    let chunk_len = ((end - cur) as usize).min(10_240);
+                                    let chunk_len = (end - cur).min(10_240) as usize;
                                     let mut chunk = vec![0u8; chunk_len];
                                     if crate::rmule::storage::platform::read_exact_or_zero_at(
                                         &file,
@@ -3262,6 +3262,23 @@ fn decode_chunked_body(mut data: &[u8]) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sending_part_length_is_bounded_before_narrowing() {
+        let start = 1u64 << 32;
+        assert_eq!(received_part_len(start, start + 8, 32), 8);
+        assert_eq!(received_part_len(start, start * 2, 32), 32);
+        assert_eq!(received_part_len(start, start - 1, 32), 0);
+    }
+
+    #[test]
+    fn test_search_result_rejects_blob_longer_than_remaining_packet() {
+        // OP_SEARCHRESULT entry with one compact BLOB tag.
+        let mut entry = [0u8; 32];
+        entry[22..26].copy_from_slice(&1u32.to_le_bytes());
+        entry[26..].copy_from_slice(&[0x87, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(parse_one_search_entry(&entry, 0, "test").is_none());
+    }
 
     #[test]
     fn test_login_packet_includes_amule_version_and_no_compression() {

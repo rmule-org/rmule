@@ -347,7 +347,7 @@ fn parse_kad2_search_res(body: &[u8]) -> Vec<SearchResult> {
                         body[pos + 3],
                     ]) as usize;
                     pos += 4;
-                    if pos + blen > body.len() {
+                    if blen > body.len() - pos {
                         return out;
                     }
                     pos += blen;
@@ -718,7 +718,7 @@ pub fn parse_kad2_source_res(body: &[u8]) -> Vec<(Ipv4Addr, u16)> {
                         body[pos + 3],
                     ]) as usize;
                     pos += 4;
-                    if pos + blen > body.len() {
+                    if blen > body.len() - pos {
                         return out;
                     }
                     pos += blen;
@@ -902,6 +902,17 @@ pub fn query_kad2_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_kad_result_rejects_blob_longer_than_remaining_packet() {
+        // One result with a single BLOB tag and no payload bytes.
+        let mut body = [0u8; 59];
+        body[32..34].copy_from_slice(&1u16.to_le_bytes());
+        body[50] = 1;
+        body[51..].copy_from_slice(&[0x07, 0x01, 0x00, 0x01, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(parse_kad2_search_res(&body).is_empty());
+        assert!(parse_kad2_source_res(&body).is_empty());
+    }
 
     #[test]
     fn test_kad2_search_source_req_and_res_parsing() {
