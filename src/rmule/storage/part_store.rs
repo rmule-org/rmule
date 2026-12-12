@@ -101,16 +101,54 @@ impl PartStore {
             )));
         }
 
-        // Merge with an immediately preceding buffered slice if contiguous
-        if let Some((&prev_off, prev_buf)) = self.pending_writes.range(..=offset).next_back()
-            && prev_off + prev_buf.len() as u64 == offset
+        // Merge with all overlapping or contiguous buffered slices so a shorter or overlapping
+        // write at the same offset never drops previously buffered bytes.
+        let mut overlapping_keys: Vec<u64> = Vec::new();
+        if let Some((&prev_off, prev_buf)) = self.pending_writes.range(..offset).next_back()
+            && prev_off.saturating_add(prev_buf.len() as u64) >= offset
         {
-            let prev_buf = self.pending_writes.get_mut(&prev_off).unwrap();
-            prev_buf.extend_from_slice(data);
-        } else {
-            self.pending_writes.insert(offset, data.to_vec());
+            overlapping_keys.push(prev_off);
         }
-        self.pending_bytes += data.len();
+        for (&k, _) in self.pending_writes.range(offset..=end) {
+            overlapping_keys.push(k);
+        }
+
+        if overlapping_keys.is_empty() {
+            self.pending_writes.insert(offset, data.to_vec());
+            self.pending_bytes += data.len();
+        } else if overlapping_keys.len() == 1
+            && overlapping_keys[0] < offset
+            && overlapping_keys[0]
+                .saturating_add(self.pending_writes[&overlapping_keys[0]].len() as u64)
+                == offset
+        {
+            // Fast path: purely contiguous append to preceding buffer
+            let prev_buf = self.pending_writes.get_mut(&overlapping_keys[0]).unwrap();
+            prev_buf.extend_from_slice(data);
+            self.pending_bytes += data.len();
+        } else {
+            let mut merged_start = offset;
+            let mut merged_end = end;
+            let mut removed: Vec<(u64, Vec<u8>)> = Vec::with_capacity(overlapping_keys.len());
+            for k in overlapping_keys {
+                if let Some(buf) = self.pending_writes.remove(&k) {
+                    self.pending_bytes = self.pending_bytes.saturating_sub(buf.len());
+                    merged_start = merged_start.min(k);
+                    merged_end = merged_end.max(k.saturating_add(buf.len() as u64));
+                    removed.push((k, buf));
+                }
+            }
+            let merged_len = (merged_end - merged_start) as usize;
+            let mut merged = vec![0u8; merged_len];
+            for (k, buf) in removed {
+                let dst = (k - merged_start) as usize;
+                merged[dst..dst + buf.len()].copy_from_slice(&buf);
+            }
+            let new_dst = (offset - merged_start) as usize;
+            merged[new_dst..new_dst + data.len()].copy_from_slice(data);
+            self.pending_bytes += merged.len();
+            self.pending_writes.insert(merged_start, merged);
+        }
 
         let chunk_idx = if snap.bitmap.chunk_size > 0 {
             Some((offset / snap.bitmap.chunk_size) as usize)
