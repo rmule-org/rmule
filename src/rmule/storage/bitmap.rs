@@ -269,16 +269,12 @@ impl TransferBitmap {
             return bm;
         }
 
-        // Normalize and merge gap intervals into half-open [start, end)
+        // aMule/eMule part.met FT_GAPSTART..FT_GAPEND are half-open [start, end)
         let mut norm_gaps: Vec<(u64, u64)> = gaps
             .iter()
             .filter_map(|g| {
                 let s = g.start.min(file_size);
-                let e = if g.end >= file_size {
-                    file_size
-                } else {
-                    g.end.saturating_add(1).min(file_size)
-                };
+                let e = g.end.min(file_size);
                 if e > s { Some((s, e)) } else { None }
             })
             .collect();
@@ -332,7 +328,7 @@ impl TransferBitmap {
             if ds > cursor {
                 gaps.push(GapRange {
                     start: cursor,
-                    end: ds - 1,
+                    end: ds,
                 });
             }
             cursor = cursor.max(de);
@@ -340,7 +336,7 @@ impl TransferBitmap {
         if cursor < self.file_size {
             gaps.push(GapRange {
                 start: cursor,
-                end: self.file_size - 1,
+                end: self.file_size,
             });
         }
         gaps

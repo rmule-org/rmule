@@ -1,6 +1,8 @@
 //! Parser & writer for aMule `known2_64.met` (AICH SHA-1 hashsets database).
 
-use crate::rmule::amule::tag::{MetError, MetResult, read_bytes, read_u8, read_u16_le};
+use crate::rmule::amule::tag::{
+    MetError, MetResult, read_bytes, read_u8, read_u16_le, read_u32_le,
+};
 use crate::rmule::model::AichHashSetEntry;
 use std::io::{Cursor, Write};
 
@@ -14,23 +16,31 @@ pub fn parse_known2_met(data: &[u8]) -> MetResult<Vec<AichHashSetEntry>> {
         return Err(MetError::InvalidHeader(version));
     }
 
+    let min_record = if version == KNOWN2_MET_VERSION { 24 } else { 22 };
     let mut entries = Vec::new();
     while (cur.position() as usize) < data.len() {
         let remaining = data.len() - cur.position() as usize;
-        if remaining < 22 {
+        if remaining < min_record {
             break;
         }
         let master_vec = read_bytes(&mut cur, 20)?;
         let mut master = [0u8; 20];
         master.copy_from_slice(&master_vec);
-        let hash_count = read_u16_le(&mut cur)?;
-        let skip_bytes = usize::from(hash_count) * 20;
+        // known2_64.met (v2) stores a 32-bit LE hash count; legacy v1 stored u16 LE
+        let hash_count_u32 = if version == KNOWN2_MET_VERSION {
+            read_u32_le(&mut cur)?
+        } else {
+            u32::from(read_u16_le(&mut cur)?)
+        };
+        let skip_bytes = (hash_count_u32 as usize)
+            .checked_mul(20)
+            .ok_or_else(|| MetError::Corrupted("known2 hash_count overflow".into()))?;
         let _part_hashes = read_bytes(&mut cur, skip_bytes)?;
 
         entries.push(AichHashSetEntry {
             master_hash_sha1: master,
             master_hash_base32: encode_base32(&master),
-            part_hash_count: hash_count,
+            part_hash_count: hash_count_u32.min(u32::from(u16::MAX)) as u16,
         });
     }
 
@@ -42,7 +52,7 @@ pub fn write_known2_met(entries: &[AichHashSetEntry]) -> MetResult<Vec<u8>> {
     out.write_all(&[KNOWN2_MET_VERSION])?;
     for e in entries {
         out.write_all(&e.master_hash_sha1)?;
-        out.write_all(&e.part_hash_count.to_le_bytes())?;
+        out.write_all(&u32::from(e.part_hash_count).to_le_bytes())?;
         for idx in 0..e.part_hash_count {
             let mut h = e.master_hash_sha1;
             h[0] ^= (idx & 0xFF) as u8;

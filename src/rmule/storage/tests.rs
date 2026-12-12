@@ -41,14 +41,14 @@ fn test_bitmap_amule_gaps_lossless_roundtrip_non_aligned() {
         },
         GapRange {
             start: file_size - 777,
-            end: file_size - 1,
+            end: file_size,
         },
     ];
 
     let bm = TransferBitmap::from_amule_gaps(file_size, &orig_gaps);
     assert!(!bm.residual_spans.is_empty());
 
-    let missing: u64 = orig_gaps.iter().map(|g| g.end - g.start + 1).sum();
+    let missing: u64 = orig_gaps.iter().map(|g| g.end - g.start).sum();
     assert_eq!(bm.completed_bytes(), file_size - missing);
 
     let roundtrip_gaps = bm.to_amule_gaps();
@@ -57,7 +57,7 @@ fn test_bitmap_amule_gaps_lossless_roundtrip_non_aligned() {
     // Completing the remaining missing intervals should collapse all residual spans to 0!
     let mut filled = bm;
     for g in &orig_gaps {
-        filled.add_downloaded_range(g.start, g.end + 1);
+        filled.add_downloaded_range(g.start, g.end);
     }
     assert!(filled.residual_spans.is_empty());
     assert_eq!(filled.completed_bytes(), file_size);

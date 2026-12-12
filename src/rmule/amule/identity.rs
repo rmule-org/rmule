@@ -7,7 +7,7 @@ use crate::rmule::ed2k::md4_digest;
 use crate::rmule::model::{ClientIdentity, encode_hex_upper};
 use std::io::{Cursor, Write};
 
-pub const PREFERENCES_DAT_VERSION: u8 = 0x0E;
+pub const PREFERENCES_DAT_VERSION: u8 = 0x14;
 
 pub fn parse_preferences_dat(data: &[u8]) -> MetResult<[u8; 16]> {
     let mut cur = Cursor::new(data);
@@ -26,13 +26,11 @@ pub fn write_preferences_dat(user_hash: &[u8; 16]) -> MetResult<Vec<u8>> {
 }
 
 pub fn parse_identity(prefs_bytes: Option<&[u8]>, cryptkey_bytes: Option<&[u8]>) -> MetResult<Option<ClientIdentity>> {
-    if prefs_bytes.is_none() && cryptkey_bytes.is_none() {
+    // Do not synthesize an all-zero UserHash if preferences.dat is absent
+    let Some(prefs) = prefs_bytes else {
         return Ok(None);
-    }
-    let user_hash = match prefs_bytes {
-        Some(b) => parse_preferences_dat(b)?,
-        None => [0u8; 16],
     };
+    let user_hash = parse_preferences_dat(prefs)?;
     let (has_key, key_len, fingerprint) = match cryptkey_bytes {
         Some(k) if !k.is_empty() => (true, k.len(), Some(encode_hex_upper(&md4_digest(k)))),
         _ => (false, 0, None),
