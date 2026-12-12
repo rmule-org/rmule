@@ -1041,7 +1041,11 @@ fn spawn_live_ed2k_session(
                                         );
                                     }
                                 }
-                                network::ServerTcpEvent::FoundSources { file_hash, peers } => {
+                                network::ServerTcpEvent::FoundSources {
+                                    file_hash,
+                                    peers,
+                                    low_id_sources,
+                                } => {
                                     let total_peers = if let Ok(mut map) = rt.found_sources.lock() {
                                         let entry = map.entry(file_hash).or_default();
                                         for p in peers {
@@ -1053,6 +1057,22 @@ fn spawn_live_ed2k_session(
                                     } else {
                                         0
                                     };
+                                    let is_high_id = rt
+                                        .state
+                                        .lock()
+                                        .map(|st| st.client_id_label.starts_with("HighID"))
+                                        .unwrap_or(false);
+                                    if is_high_id
+                                        && !low_id_sources.is_empty()
+                                        && let Ok(mut tx_guard) = rt.server_tx.lock()
+                                        && let Some(ref mut tx) = *tx_guard
+                                    {
+                                        for low_id in low_id_sources.into_iter().take(8) {
+                                            let pkt =
+                                                network::build_callback_request_packet(low_id);
+                                            let _ = tx.write_all(&pkt);
+                                        }
+                                    }
                                     if let Ok(mut st) = rt.state.lock()
                                         && let Some(dl) = st
                                             .downloads
@@ -1062,6 +1082,91 @@ fn spawn_live_ed2k_session(
                                         dl.sources_total = dl.sources_total.max(total_peers);
                                     }
                                 }
+                                network::ServerTcpEvent::CallbackRequested {
+                                    requester_ip,
+                                    requester_port,
+                                } => {
+                                    let rt_cb = rt.clone();
+                                    std::thread::spawn(move || {
+                                        let (
+                                            blocked,
+                                            nick,
+                                            port,
+                                            user_hash,
+                                            max_upload_kbps,
+                                            upload_queue_size,
+                                            shared_files,
+                                            proxy,
+                                        ) = {
+                                            let st = rt_cb.state.lock().unwrap();
+                                            (
+                                                st.is_peer_ip_blocked(requester_ip),
+                                                st.config.nick.clone(),
+                                                st.config.tcp_port,
+                                                st.identity.as_ref().map(|i| i.user_hash),
+                                                st.config.max_upload_kbps,
+                                                st.config.upload_queue_size as usize,
+                                                st.shared_files.clone(),
+                                                network::Socks5Config::from_rmule_config(
+                                                    &st.config,
+                                                ),
+                                            )
+                                        };
+                                        if blocked {
+                                            return;
+                                        }
+                                        let peer_label =
+                                            format!("{requester_ip}:{requester_port}");
+                                        let Ok(stream) = network::connect_tcp_maybe_socks5(
+                                            std::net::SocketAddrV4::new(
+                                                requester_ip,
+                                                requester_port,
+                                            ),
+                                            Duration::from_secs(4),
+                                            proxy.as_ref(),
+                                        ) else {
+                                            return;
+                                        };
+                                        network::handle_inbound_peer(
+                                            stream,
+                                            &peer_label,
+                                            &nick,
+                                            port,
+                                            user_hash,
+                                            max_upload_kbps,
+                                            upload_queue_size,
+                                            &rt_cb.upload_ctrl,
+                                            shared_files,
+                                            &rt_cb.shutdown,
+                                            |fname, bytes, speed| {
+                                                if let Ok(mut st) = rt_cb.state.lock() {
+                                                    if let Some(u) = st
+                                                        .uploads
+                                                        .iter_mut()
+                                                        .find(|u| u.peer_address == peer_label)
+                                                    {
+                                                        u.file_name = fname.to_string();
+                                                        u.transferred_bytes = bytes;
+                                                        u.speed_bps = speed;
+                                                        u.status = "Uploading".to_string();
+                                                    } else {
+                                                        st.uploads.push(UploadSession {
+                                                            peer_address: peer_label.clone(),
+                                                            file_name: fname.to_string(),
+                                                            transferred_bytes: bytes,
+                                                            speed_bps: speed,
+                                                            status: "Uploading".to_string(),
+                                                        });
+                                                    }
+                                                }
+                                            },
+                                        );
+                                        if let Ok(mut st) = rt_cb.state.lock() {
+                                            st.uploads.retain(|u| u.peer_address != peer_label);
+                                        }
+                                    });
+                                }
+                                network::ServerTcpEvent::CallbackFailed { .. } => {}
                             }
                         }
                     }
