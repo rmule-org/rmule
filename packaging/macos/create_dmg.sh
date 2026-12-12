@@ -65,8 +65,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Ad-hoc sign bundle so macOS Gatekeeper / local launch stays clean
-codesign --force --deep --sign - "$APP_DIR" || true
+for helper in rmuled rmule-cli; do
+  codesign --force --sign - "$APP_DIR/Contents/MacOS/$helper"
+done
+codesign --force --sign - "$APP_DIR"
+codesign --verify --deep --strict "$APP_DIR"
 
 # Add /Applications drag-to-install link
 ln -s /Applications "$WORK_DIR/dmg/Applications"
