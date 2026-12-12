@@ -1763,6 +1763,31 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                 }
             }
 
+            // Also query Kademlia2 DHT for sources when Kad nodes are available
+            let kad_seeds: Vec<KadNode> = rt
+                .state
+                .lock()
+                .map(|s| {
+                    if s.config.connect_kad {
+                        s.kad_nodes
+                            .iter()
+                            .filter(|n| !s.is_peer_ip_blocked(n.ip))
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .unwrap_or_default();
+            if !kad_seeds.is_empty() && !cancel.load(Ordering::Acquire) {
+                let kad_peers = kad::query_kad2_sources(&kad_seeds, &file_hash, file_size, &cancel);
+                for p in kad_peers {
+                    if seen.insert(p) {
+                        peers.push((p.0, p.1, "Kad2 DHT"));
+                    }
+                }
+            }
+
             if let Ok(mut st) = rt.state.lock() {
                 if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id) {
                     dl.sources_total = dl.sources_total.max(peers.len() as u32);
