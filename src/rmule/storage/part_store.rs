@@ -255,13 +255,6 @@ impl PartStore {
         if chunk_idx >= snap.bitmap.chunk_count {
             return Ok(false);
         }
-        let expected = if snap.bitmap.chunk_count == 1 {
-            snap.ed2k_md4
-        } else if let Some(&h) = snap.ed2k_part_hashes.get(chunk_idx) {
-            h
-        } else {
-            return Ok(false);
-        };
 
         let chunk_start = chunk_idx as u64 * snap.bitmap.chunk_size;
         let chunk_end = (chunk_start + snap.bitmap.chunk_size).min(snap.file_size);
@@ -282,7 +275,21 @@ impl PartStore {
         }
         let actual = hasher.finalize();
 
-        if actual == expected {
+        let matches = if snap.bitmap.chunk_count == 1 && snap.file_size < snap.bitmap.chunk_size {
+            actual == snap.ed2k_md4
+        } else if let Some(&expected) = snap.ed2k_part_hashes.get(chunk_idx) {
+            actual == expected
+        } else if snap.bitmap.chunk_count == 1 && snap.file_size == snap.bitmap.chunk_size {
+            // Exact 9,728,000-byte eD2K files have root hash = MD4(MD4(chunk_0) || MD4(""))
+            let mut root = Md4::new();
+            root.update(&actual);
+            root.update(&crate::rmule::ed2k::md4_digest(&[]));
+            root.finalize() == snap.ed2k_md4
+        } else {
+            return Ok(false);
+        };
+
+        if matches {
             snap.bitmap.mark_chunk_verified(chunk_idx);
             Ok(true)
         } else {
