@@ -586,3 +586,53 @@ fn test_inbound_p2p_connection_cap_and_slot_release() {
     drop(g3);
     assert_eq!(active.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn test_ipfilter_enforcement_level_and_dedup() {
+    use crate::rmule::model::{IpFilterRule, dedup_ip_filter_rules, is_ip_blocked};
+    use std::net::Ipv4Addr;
+
+    let mut rules = vec![
+        IpFilterRule {
+            start_ip: Ipv4Addr::new(10, 0, 0, 1),
+            end_ip: Ipv4Addr::new(10, 0, 0, 10),
+            level: 0,
+            description: "Blocked range".into(),
+        },
+        IpFilterRule {
+            start_ip: Ipv4Addr::new(10, 0, 0, 1),
+            end_ip: Ipv4Addr::new(10, 0, 0, 10),
+            level: 0,
+            description: "Duplicate".into(),
+        },
+        IpFilterRule {
+            start_ip: Ipv4Addr::new(192, 168, 1, 1),
+            end_ip: Ipv4Addr::new(192, 168, 1, 255),
+            level: 200,
+            description: "Above filter level".into(),
+        },
+    ];
+    dedup_ip_filter_rules(&mut rules);
+    assert_eq!(rules.len(), 2);
+
+    assert!(is_ip_blocked(&rules, Ipv4Addr::new(10, 0, 0, 5), 127));
+    assert!(!is_ip_blocked(&rules, Ipv4Addr::new(10, 0, 0, 11), 127));
+    assert!(!is_ip_blocked(&rules, Ipv4Addr::new(192, 168, 1, 50), 127));
+    assert!(is_ip_blocked(&rules, Ipv4Addr::new(192, 168, 1, 50), 201));
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut st = super::server::DaemonState::new(tmp.path().to_path_buf());
+    st.ip_filter_rules = rules;
+    st.config.ip_filter_enabled = true;
+    st.config.ip_filter_servers = true;
+    st.config.ip_filter_level = 127;
+    assert!(st.is_peer_ip_blocked(Ipv4Addr::new(10, 0, 0, 5)));
+    assert!(st.is_server_ip_blocked(Ipv4Addr::new(10, 0, 0, 5)));
+
+    st.config.ip_filter_servers = false;
+    assert!(st.is_peer_ip_blocked(Ipv4Addr::new(10, 0, 0, 5)));
+    assert!(!st.is_server_ip_blocked(Ipv4Addr::new(10, 0, 0, 5)));
+
+    st.config.ip_filter_enabled = false;
+    assert!(!st.is_peer_ip_blocked(Ipv4Addr::new(10, 0, 0, 5)));
+}

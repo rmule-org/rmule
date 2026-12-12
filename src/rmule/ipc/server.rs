@@ -15,7 +15,7 @@ use crate::rmule::model::{
     DownloadCategory, DownloadItem, DownloadStatus, FriendEntry, GapRange, ImportReport,
     IpFilterRule, KadNode, LogEntry, LogLevel, PeerSourceInfo, Priority, RMuleConfig,
     SearchResult, SearchScope, SearchSession, ServerEntry, SharedFile, StatSample, UploadSession,
-    encode_hex_upper, format_bytes, infer_file_type,
+    dedup_ip_filter_rules, encode_hex_upper, format_bytes, infer_file_type, is_ip_blocked,
 };
 use crate::rmule::network;
 use crate::rmule::storage::bitmap::TransferBitmap;
@@ -321,6 +321,7 @@ impl DaemonState {
         }
         if !data.ip_filter_rules.is_empty() {
             self.ip_filter_rules.extend(data.ip_filter_rules);
+            dedup_ip_filter_rules(&mut self.ip_filter_rules);
         }
 
         let summary = data.report.summary_line();
@@ -379,6 +380,17 @@ impl DaemonState {
             self.push_log(LogLevel::Warning, "RMDF", msg.clone());
             (msg, true)
         }
+    }
+
+    pub fn is_peer_ip_blocked(&self, ip: Ipv4Addr) -> bool {
+        self.config.ip_filter_enabled
+            && is_ip_blocked(&self.ip_filter_rules, ip, self.config.ip_filter_level)
+    }
+
+    pub fn is_server_ip_blocked(&self, ip: Ipv4Addr) -> bool {
+        self.config.ip_filter_enabled
+            && self.config.ip_filter_servers
+            && is_ip_blocked(&self.ip_filter_rules, ip, self.config.ip_filter_level)
     }
 
     pub fn persist_config_best_effort(&self) {
@@ -1068,10 +1080,10 @@ fn spawn_live_ed2k_session(
 
 fn connect_single_server(id: u64, rt: &Arc<DaemonRuntime>) -> Option<(bool, String)> {
     let target = {
-        let st = rt.state.lock().unwrap();
+        let mut st = rt.state.lock().unwrap();
         let user_hash = st.identity.as_ref().map(|i| i.user_hash);
         let proxy = network::Socks5Config::from_rmule_config(&st.config);
-        st.servers.iter().find(|s| s.id == id).map(|s| {
+        let found = st.servers.iter().find(|s| s.id == id).map(|s| {
             (
                 s.ip,
                 s.port,
@@ -1080,8 +1092,14 @@ fn connect_single_server(id: u64, rt: &Arc<DaemonRuntime>) -> Option<(bool, Stri
                 user_hash,
                 proxy,
             )
-        })
-    }?;
+        })?;
+        if st.is_server_ip_blocked(found.0) {
+            let msg = format!("Blocked server {} by IPFilter.", found.0);
+            st.push_log(LogLevel::Warning, "IPFilter", msg.clone());
+            return Some((false, msg));
+        }
+        found
+    };
     let (ip, port, nick, client_port, user_hash, proxy) = target;
 
     // Close any prior live eD2K server session before connecting to a new one
@@ -1361,11 +1379,21 @@ fn spawn_inbound_p2p_listener(rt: Arc<DaemonRuntime>) {
         while !rt.shutdown.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, peer_addr)) => {
-                    let limit = rt
+                    let (blocked, limit) = rt
                         .state
                         .lock()
-                        .map(|s| effective_inbound_p2p_limit(s.config.max_connections))
-                        .unwrap_or(DEFAULT_INBOUND_P2P_CONNS);
+                        .map(|s| {
+                            let is_blocked = match peer_addr.ip() {
+                                IpAddr::V4(v4) => s.is_peer_ip_blocked(v4),
+                                IpAddr::V6(_) => false,
+                            };
+                            (is_blocked, effective_inbound_p2p_limit(s.config.max_connections))
+                        })
+                        .unwrap_or((false, DEFAULT_INBOUND_P2P_CONNS));
+                    if blocked {
+                        drop(stream);
+                        continue;
+                    }
                     let Some(guard) = try_acquire_conn_slot(&active_conns, limit) else {
                         drop(stream);
                         continue;
@@ -1676,6 +1704,14 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                             let Some((pip, pport, origin_label)) = next_peer else {
                                 break;
                             };
+                            if rt_w
+                                .state
+                                .lock()
+                                .map(|st| st.is_peer_ip_blocked(pip))
+                                .unwrap_or(false)
+                            {
+                                continue;
+                            }
                             let peer_addr_str = format!("{pip}:{pport}");
                             if let Ok(mut st) = rt_w.state.lock()
                                 && let Some(dl) =
@@ -2544,9 +2580,13 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
             }
         }
         RpcRequest::BootstrapKad => {
-            let seeds = {
+            let seeds: Vec<KadNode> = {
                 let st = state_lock.lock().unwrap();
-                st.kad_nodes.clone()
+                st.kad_nodes
+                    .iter()
+                    .filter(|n| !st.is_peer_ip_blocked(n.ip))
+                    .cloned()
+                    .collect()
             };
             let res = kad::bootstrap_kad2(&seeds);
             let mut st = state_lock.lock().unwrap();
