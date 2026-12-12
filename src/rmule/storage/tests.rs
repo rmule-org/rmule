@@ -673,3 +673,21 @@ fn test_verify_chunk_exact_9728000_byte_file() {
         "exact 9,728,000-byte file must pass MD4 verification"
     );
 }
+
+#[test]
+fn test_rmdl_rejects_oversized_geometry_before_alloc() {
+    // Craft a valid-CRC header+footer with malicious file_size = u64::MAX and block_size = 1
+    let mut buf = vec![0u8; 68];
+    buf[0x00..0x08].copy_from_slice(b"RMDL\x01\x02\r\n");
+    buf[0x08..0x0A].copy_from_slice(&0x0102u16.to_le_bytes()); // version
+    buf[0x0C..0x10].copy_from_slice(&1u32.to_le_bytes()); // chunk_size = 1
+    buf[0x10..0x14].copy_from_slice(&1u32.to_le_bytes()); // block_size = 1
+    buf[0x18..0x20].copy_from_slice(&u64::MAX.to_le_bytes()); // file_size
+    let hcrc = crate::rmule::storage::crc32c::crc32c(&buf[0x00..0x3C]);
+    buf[0x3C..0x40].copy_from_slice(&hcrc.to_le_bytes());
+    let fcrc = crate::rmule::storage::crc32c::crc32c(&buf[0x00..0x40]);
+    buf[0x40..0x44].copy_from_slice(&fcrc.to_le_bytes());
+
+    let err = decode_rmdl(&buf).expect_err("must reject malicious geometry without OOM");
+    assert!(format!("{err}").contains("geometry"), "unexpected err: {err}");
+}

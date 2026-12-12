@@ -333,6 +333,25 @@ pub fn decode_rmdl(data: &[u8]) -> RmdfResult<RmdlSnapshot> {
         return Err(RmdfError::Corrupted("Section directory exceeds file bounds".into()));
     }
 
+    const MAX_RMDL_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024 * 1024; // 16 TiB
+    const MIN_CHUNK_SIZE: u64 = 64 * 1024;
+    const MIN_BLOCK_SIZE: u64 = 16 * 1024;
+    const MAX_CHUNK_COUNT: u64 = 2_000_000;
+    const MAX_BLOCK_COUNT: u64 = 100_000_000;
+
+    let eff_chunk_size = if chunk_size > 0 { chunk_size } else { ED2K_CHUNK_SIZE };
+    let eff_block_size = if block_size > 0 { block_size } else { ED2K_BLOCK_SIZE };
+    if file_size > MAX_RMDL_FILE_SIZE
+        || eff_chunk_size < MIN_CHUNK_SIZE
+        || eff_block_size < MIN_BLOCK_SIZE
+        || file_size.div_ceil(eff_chunk_size) > MAX_CHUNK_COUNT
+        || file_size.div_ceil(eff_block_size) > MAX_BLOCK_COUNT
+    {
+        return Err(RmdfError::Corrupted(format!(
+            "Invalid RMDF geometry: file_size={file_size}, chunk_size={eff_chunk_size}, block_size={eff_block_size}"
+        )));
+    }
+
     let mut snap = RmdlSnapshot {
         flags,
         status,
@@ -352,11 +371,7 @@ pub fn decode_rmdl(data: &[u8]) -> RmdfResult<RmdlSnapshot> {
         blake3_root: None,
         ed2k_part_hashes: Vec::new(),
         blake3_chunk_hashes: Vec::new(),
-        bitmap: TransferBitmap::with_geometry(
-            file_size,
-            if chunk_size > 0 { chunk_size } else { ED2K_CHUNK_SIZE },
-            if block_size > 0 { block_size } else { ED2K_BLOCK_SIZE },
-        ),
+        bitmap: TransferBitmap::with_geometry(file_size, eff_chunk_size, eff_block_size),
         cached_peers: Vec::new(),
         raw_tags: Vec::new(),
     };
@@ -595,12 +610,27 @@ fn encode_progress_bitmap(bm: &TransferBitmap) -> RmdfResult<Vec<u8>> {
 fn decode_progress_bitmap(bytes: &[u8], bm: &mut TransferBitmap) -> RmdfResult<()> {
     let mut cur = Cursor::new(bytes);
     let chunk_count = read_u32(&mut cur)? as usize;
-    let chunk_bytes = (chunk_count * 2).div_ceil(8);
+    let chunk_bytes = chunk_count
+        .checked_mul(2)
+        .map(|b| b.div_ceil(8))
+        .ok_or_else(|| RmdfError::Corrupted("chunk_count overflow".into()))?;
+    let rem_after_chunk = bytes.len().saturating_sub(cur.position() as usize);
+    if chunk_bytes > rem_after_chunk {
+        return Err(RmdfError::Corrupted(format!(
+            "chunk_bits length {chunk_bytes} exceeds section size {rem_after_chunk}"
+        )));
+    }
     let mut chunk_bits = vec![0u8; chunk_bytes];
     cur.read_exact(&mut chunk_bits)?;
 
     let block_count = read_u32(&mut cur)? as usize;
     let block_bytes = block_count.div_ceil(8);
+    let rem_after_block = bytes.len().saturating_sub(cur.position() as usize);
+    if block_bytes > rem_after_block {
+        return Err(RmdfError::Corrupted(format!(
+            "block_bits length {block_bytes} exceeds section size {rem_after_block}"
+        )));
+    }
     let mut block_bits = vec![0u8; block_bytes];
     cur.read_exact(&mut block_bits)?;
 

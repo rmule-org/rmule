@@ -959,3 +959,60 @@ fn test_local_listener_instance_lock_prevents_concurrent_bind() {
     let third = LocalListener::bind(&endpoint).expect("re-bind succeeds after release");
     drop(third);
 }
+
+#[test]
+fn test_remote_rpc_redacts_passwords_and_blocks_host_paths() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let endpoint = tmp.path().join("redact_rmuled.sock");
+    let config_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&config_dir).expect("create cfg dir");
+    std::fs::write(
+        config_dir.join("rmule.conf"),
+        format!(
+            "[eMule]\nTempDir={}\nIncomingDir={}\nPort=0\n[Proxy]\nProxyPassword=my-proxy-secret\n",
+            tmp.path().join("temp").display(),
+            tmp.path().join("incoming").display()
+        ),
+    )
+    .expect("write rmule.conf");
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("pick free port");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let server = DaemonServer::new(endpoint.clone(), config_dir)
+        .with_remote_listen(format!("127.0.0.1:{port}"), "my-ec-secret".to_string());
+    let handle = std::thread::spawn(move || {
+        let _ = server.run_forever();
+    });
+
+    let remote = IpcClient::remote("127.0.0.1", port, "my-ec-secret");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while remote.call(RpcRequest::Ping).is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Remote GetState must redact ec_password and proxy_password
+    match remote.call(RpcRequest::GetState).expect("remote GetState") {
+        RpcResponse::State { snapshot, .. } => {
+            assert!(snapshot.config.ec_password.is_empty());
+            assert!(snapshot.config.proxy_password.is_empty());
+        }
+        other => panic!("expected State, got {other:?}"),
+    }
+
+    // Remote AddLocalSharedFile must be rejected
+    match remote
+        .call(RpcRequest::AddLocalSharedFile {
+            path: "/etc/passwd".into(),
+        })
+        .expect("remote add local")
+    {
+        RpcResponse::Error { message } => assert!(message.contains("remote RPC")),
+        other => panic!("expected Error blocking remote path, got {other:?}"),
+    }
+
+    let local = IpcClient::new(endpoint);
+    local.call(RpcRequest::Shutdown).expect("shutdown");
+    let _ = handle.join();
+}

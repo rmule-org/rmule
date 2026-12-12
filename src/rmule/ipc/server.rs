@@ -962,7 +962,46 @@ fn handle_stream<S: Read + Write>(
                     {
                         l.record_success(ip);
                     }
-                    dispatch_request(env.request, &rt)
+                    let is_remote = remote_auth.is_some();
+                    if is_remote {
+                        match env.request {
+                            RpcRequest::AddLocalSharedFile { .. }
+                            | RpcRequest::ImportPath { .. }
+                            | RpcRequest::LoadRmdlDir { .. } => RpcResponse::Error {
+                                message: "Local filesystem paths cannot be accessed over remote RPC."
+                                    .to_string(),
+                            },
+                            RpcRequest::UpdateConfig { mut config } => {
+                                if let Ok(st) = rt.state.lock() {
+                                    config.incoming_dir = st.config.incoming_dir.clone();
+                                    config.temp_dir = st.config.temp_dir.clone();
+                                    if config.ec_password.is_empty() {
+                                        config.ec_password = st.config.ec_password.clone();
+                                    }
+                                    if config.proxy_password.is_empty() {
+                                        config.proxy_password = st.config.proxy_password.clone();
+                                    }
+                                }
+                                let mut resp =
+                                    dispatch_request(RpcRequest::UpdateConfig { config }, &rt);
+                                if let RpcResponse::State { ref mut snapshot, .. } = resp {
+                                    snapshot.config.ec_password.clear();
+                                    snapshot.config.proxy_password.clear();
+                                }
+                                resp
+                            }
+                            other => {
+                                let mut resp = dispatch_request(other, &rt);
+                                if let RpcResponse::State { ref mut snapshot, .. } = resp {
+                                    snapshot.config.ec_password.clear();
+                                    snapshot.config.proxy_password.clear();
+                                }
+                                resp
+                            }
+                        }
+                    } else {
+                        dispatch_request(env.request, &rt)
+                    }
                 }
             } else {
                 dispatch_request(env.request, &rt)
