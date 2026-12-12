@@ -616,6 +616,7 @@ fn default_upload_queue_size() -> u32 {
 
 /// Core configuration for rMule (`rmule.toml`), aligned with aMule's `PrefsUnifiedDlg` categories.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RMuleConfig {
     // General
     pub nick: String,

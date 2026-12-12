@@ -11,14 +11,14 @@ fn test_daemon_ipc_full_lifecycle_and_reconnect_persistence() {
     let config_dir = tmp.path().join("cfg");
     std::fs::create_dir_all(&config_dir).expect("create cfg dir");
     std::fs::write(
-        config_dir.join("rmule.conf"),
+        config_dir.join("rmule.toml"),
         format!(
-            "[eMule]\nTempDir={}\nIncomingDir={}\nPort=0\n",
-            tmp.path().join("temp").display(),
-            tmp.path().join("incoming").display()
+            "temp_dir = {:?}\nincoming_dir = {:?}\ntcp_port = 0\n",
+            tmp.path().join("temp").display().to_string(),
+            tmp.path().join("incoming").display().to_string()
         ),
     )
-    .expect("write isolated rmule.conf");
+    .expect("write isolated rmule.toml");
 
     let server = DaemonServer::new(endpoint.clone(), config_dir);
     let handle = std::thread::spawn(move || {
@@ -109,14 +109,14 @@ fn test_remote_tcp_rpc_auth_and_control() {
     let config_dir = tmp.path().join("cfg");
     std::fs::create_dir_all(&config_dir).expect("create cfg dir");
     std::fs::write(
-        config_dir.join("rmule.conf"),
+        config_dir.join("rmule.toml"),
         format!(
-            "[eMule]\nTempDir={}\nIncomingDir={}\nPort=0\n",
-            tmp.path().join("temp").display(),
-            tmp.path().join("incoming").display()
+            "temp_dir = {:?}\nincoming_dir = {:?}\ntcp_port = 0\n",
+            tmp.path().join("temp").display().to_string(),
+            tmp.path().join("incoming").display().to_string()
         ),
     )
-    .expect("write isolated rmule.conf");
+    .expect("write isolated rmule.toml");
 
     let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
     let tcp_port = probe_listener.local_addr().unwrap().port();
@@ -646,14 +646,14 @@ fn test_rpc_get_state_if_changed_skips_unchanged_snapshot() {
     let config_dir = tmp.path().join("cfg");
     std::fs::create_dir_all(&config_dir).expect("create cfg dir");
     std::fs::write(
-        config_dir.join("rmule.conf"),
+        config_dir.join("rmule.toml"),
         format!(
-            "[eMule]\nTempDir={}\nIncomingDir={}\nPort=0\n",
-            tmp.path().join("temp").display(),
-            tmp.path().join("incoming").display()
+            "temp_dir = {:?}\nincoming_dir = {:?}\ntcp_port = 0\n",
+            tmp.path().join("temp").display().to_string(),
+            tmp.path().join("incoming").display().to_string()
         ),
     )
-    .expect("write rmule.conf");
+    .expect("write rmule.toml");
 
     let server = DaemonServer::new(endpoint.clone(), config_dir);
     let handle = std::thread::spawn(move || {
@@ -891,14 +891,14 @@ fn test_remove_download_waits_for_worker_and_prevents_resurrection() {
     let incoming_dir = tmp.path().join("incoming");
     std::fs::create_dir_all(&config_dir).expect("create cfg dir");
     std::fs::write(
-        config_dir.join("rmule.conf"),
+        config_dir.join("rmule.toml"),
         format!(
-            "[eMule]\nTempDir={}\nIncomingDir={}\nPort=0\n",
-            temp_dir.display(),
-            incoming_dir.display()
+            "temp_dir = {:?}\nincoming_dir = {:?}\ntcp_port = 0\n",
+            temp_dir.display().to_string(),
+            incoming_dir.display().to_string()
         ),
     )
-    .expect("write rmule.conf");
+    .expect("write rmule.toml");
 
     let server = DaemonServer::new(endpoint.clone(), config_dir.clone());
     let handle = std::thread::spawn(move || {
@@ -967,14 +967,14 @@ fn test_remote_rpc_redacts_passwords_and_blocks_host_paths() {
     let config_dir = tmp.path().join("cfg");
     std::fs::create_dir_all(&config_dir).expect("create cfg dir");
     std::fs::write(
-        config_dir.join("rmule.conf"),
+        config_dir.join("rmule.toml"),
         format!(
-            "[eMule]\nTempDir={}\nIncomingDir={}\nPort=0\n[Proxy]\nProxyPassword=my-proxy-secret\n",
-            tmp.path().join("temp").display(),
-            tmp.path().join("incoming").display()
+            "temp_dir = {:?}\nincoming_dir = {:?}\ntcp_port = 0\nproxy_password = \"my-proxy-secret\"\n",
+            tmp.path().join("temp").display().to_string(),
+            tmp.path().join("incoming").display().to_string()
         ),
     )
-    .expect("write rmule.conf");
+    .expect("write rmule.toml");
 
     let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("pick free port");
     let port = probe.local_addr().unwrap().port();
