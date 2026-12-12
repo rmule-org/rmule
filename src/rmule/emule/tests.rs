@@ -61,6 +61,74 @@ fn test_ed2k_link_parsing_and_formatting() {
 }
 
 #[test]
+fn test_ed2k_link_handles_unicode_filenames_and_rejects_non_hex_digests() {
+    let hash = "31D6CFE0D16AE931B73C59D7E0C089C0";
+    let link = format!("ed2k://|file|资料.txt|1|{hash}|/");
+    assert!(matches!(ed2k::parse_ed2k_link(&link), Some(ed2k::Ed2kLink::File { name, .. }) if name == "资料.txt"));
+    let invalid_hash = format!("aé{}", "0".repeat(29));
+    assert!(ed2k::parse_ed2k_link(&format!("ed2k://|file|资料.txt|1|{invalid_hash}|/")).is_none());
+}
+
+#[test]
+fn test_import_canceled_met_wire_format_and_legacy_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("canceled.met");
+    let mut bytes = vec![0x21, 0x02, 0x00, 0x00, 0x00];
+    bytes.extend_from_slice(&[0xAA; 16]);
+    bytes.extend_from_slice(&[0xBB; 16]);
+    fs::write(&path, &bytes).unwrap();
+    let old_path = tmp.path().join("cancelled.met");
+    let mut legacy = vec![0x22, 1, 0, 0, 0];
+    legacy.extend_from_slice(&[0xCC; 16]);
+    legacy.push(0);
+    fs::write(&old_path, legacy).unwrap();
+
+    let imported = import_emule_directory(tmp.path(), 1);
+    assert_eq!(imported.cancelled_hashes, [[0xAA; 16], [0xBB; 16]]);
+    assert_eq!(import_single_file(&path, 1).cancelled_hashes, imported.cancelled_hashes);
+    assert_eq!(import_single_file(&old_path, 1).cancelled_hashes, [[0xCC; 16]]);
+    fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    assert!(!import_single_file(&path, 1).report.warnings.is_empty());
+}
+
+#[test]
+fn test_import_uses_legacy_temp_dir_for_lookup_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    generate_sample_emule_dir(tmp.path()).unwrap();
+    let custom_path = tmp.path().join("Legacy downloads");
+    fs::rename(tmp.path().join("Temp"), &custom_path).unwrap();
+    let config_path = tmp.path().join("amule.conf");
+    let config = "[eMule]\nTempDir=Legacy downloads\nNick=Legacy Nick\n";
+    fs::write(&config_path, config).unwrap();
+
+    let imported = import_emule_directory(tmp.path(), 1);
+    assert_eq!(imported.downloads.len(), 3);
+    assert!(imported.downloads.iter().all(|item| {
+        item.source_met_path.as_ref().is_some_and(|path| path.starts_with(&custom_path))
+    }));
+    assert!(imported.config.is_none());
+    assert_eq!(fs::read_to_string(config_path).unwrap(), config);
+}
+
+#[test]
+fn test_import_non_utf8_ipfilter_in_directory_and_single_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("ipfilter.dat");
+    fs::write(&path, b"203.0.113.0 - 203.0.113.255 , 127 , caf\xE9\n").unwrap();
+    let mut utf16 = vec![0xFF, 0xFE];
+    utf16.extend("192.0.2.0 - 192.0.2.255 , 10 , 测试\n".encode_utf16().flat_map(u16::to_le_bytes));
+    let static_path = tmp.path().join("ipfilter_static.dat");
+    fs::write(&static_path, utf16).unwrap();
+
+    let dir = import_emule_directory(tmp.path(), 1);
+    assert_eq!(dir.report.ip_filter_rules_imported, 2);
+    assert_eq!(dir.ip_filter_rules[0].description, "café");
+    assert_eq!(dir.ip_filter_rules[1].description, "测试");
+    assert_eq!(import_single_file(&path, 1).ip_filter_rules[0].description, "café");
+    assert_eq!(import_single_file(&static_path, 1).ip_filter_rules[0].description, "测试");
+}
+
+#[test]
 fn test_ed2k_chunk_hash_single_and_multi() {
     let data = b"hello ed2k hashing";
     let (root, parts, size) = ed2k::compute_ed2k_hash_reader(Cursor::new(data)).unwrap();

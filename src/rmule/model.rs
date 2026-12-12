@@ -470,9 +470,28 @@ pub struct FriendEntry {
     pub messages: Vec<ChatMessage>,
 }
 
+#[derive(PartialEq, Eq, Hash)]
+pub(crate) enum FriendIdentity {
+    Hash([u8; 16]),
+    Endpoint(Ipv4Addr, u16),
+    Name(String),
+}
+
 impl FriendEntry {
     pub fn hash_hex(&self) -> String {
         encode_hex_upper(&self.user_hash)
+    }
+
+    pub(crate) fn identity(&self) -> FriendIdentity {
+        if self.user_hash != [0; 16] {
+            FriendIdentity::Hash(self.user_hash)
+        } else if let Some(ip) = self.last_ip
+            && self.last_port != 0
+        {
+            FriendIdentity::Endpoint(ip, self.last_port)
+        } else {
+            FriendIdentity::Name(self.name.clone())
+        }
     }
 }
 
@@ -1012,7 +1031,7 @@ pub fn encode_hex_upper(bytes: &[u8]) -> String {
 
 pub fn decode_hex_16(hex: &str) -> Option<[u8; 16]> {
     let hex = hex.trim();
-    if hex.len() != 32 {
+    if hex.len() != 32 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 16];
