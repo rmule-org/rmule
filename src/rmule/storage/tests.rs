@@ -632,3 +632,44 @@ fn test_part_store_refuses_to_overwrite_verified_chunk() {
     let err = store.write_slice(0, &[0xFF; 16], &mut snap);
     assert!(err.is_err(), "overwriting a verified chunk must fail");
 }
+
+#[test]
+fn test_verify_chunk_exact_9728000_byte_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let temp_dir = tmp.path().join("temp");
+    let data = vec![0xA5u8; crate::rmule::model::ED2K_CHUNK_SIZE as usize];
+    let (root_hash, _part_hashes, size) =
+        ed2k::compute_ed2k_hash_reader(std::io::Cursor::new(&data)).expect("ed2k hash");
+    assert_eq!(size, 9_728_000);
+
+    // Even without ed2k_part_hashes populated, exact 9,728,000-byte file must verify via root = MD4(chunk_0 || MD4(""))
+    let mut snap = RmdlSnapshot {
+        flags: 0,
+        status: DownloadStatus::Downloading,
+        priority: Priority::Normal,
+        category: 0,
+        file_size: size,
+        ed2k_md4: root_hash,
+        created_at: 1000,
+        updated_at: 1000,
+        last_seen_complete: 0,
+        transferred_bytes: 0,
+        file_name: "exact_chunk.bin".to_string(),
+        target_dir: temp_dir.display().to_string(),
+        file_type: "Any".to_string(),
+        part_file_alias: None,
+        aich_hash: None,
+        blake3_root: None,
+        ed2k_part_hashes: Vec::new(),
+        blake3_chunk_hashes: Vec::new(),
+        bitmap: TransferBitmap::new(size),
+        cached_peers: Vec::new(),
+        raw_tags: Vec::new(),
+    };
+    let mut store = PartStore::open(&temp_dir, &snap).expect("open store");
+    store.write_slice(0, &data, &mut snap).expect("write");
+    assert!(
+        store.verify_chunk(0, &mut snap).expect("verify exact chunk"),
+        "exact 9,728,000-byte file must pass MD4 verification"
+    );
+}
