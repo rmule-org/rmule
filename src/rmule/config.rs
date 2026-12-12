@@ -18,6 +18,12 @@ pub fn format_rmule_toml(cfg: &RMuleConfig) -> String {
     toml::to_string_pretty(cfg).unwrap_or_else(|_| format_rmule_conf(cfg))
 }
 
+/// Persists `rmule.toml` atomically with owner-only (`0600` on Unix) permissions.
+pub fn save_rmule_toml_atomic(path: &Path, cfg: &RMuleConfig) -> std::io::Result<()> {
+    let text = format_rmule_toml(cfg);
+    crate::rmule::storage::platform::write_private_file_atomic(path, text.as_bytes())
+}
+
 /// Loads `rmule.toml` from `config_dir` (auto-migrating legacy `rmule.conf` INI if present).
 pub fn load_rmule_config(config_dir: &Path) -> (RMuleConfig, Option<PathBuf>) {
     let toml_path = config_dir.join("rmule.toml");
@@ -33,7 +39,7 @@ pub fn load_rmule_config(config_dir: &Path) -> (RMuleConfig, Option<PathBuf>) {
         && let Ok(text) = std::fs::read_to_string(&legacy_ini)
     {
         let cfg = parse_ini_conf(&text);
-        let _ = std::fs::write(&toml_path, format_rmule_toml(&cfg));
+        let _ = save_rmule_toml_atomic(&toml_path, &cfg);
         return (cfg, Some(toml_path));
     }
 
@@ -414,4 +420,34 @@ fn parse_bool(val: &str) -> bool {
         val.trim().to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+#[cfg(test)]
+mod atomic_config_tests {
+    use super::*;
+
+    #[test]
+    fn test_save_rmule_toml_atomic_permissions_and_roundtrip() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join("rmule.toml");
+        let mut cfg = RMuleConfig::default();
+        cfg.ec_password = "super-secret-ec-pass".to_string();
+        cfg.proxy_password = "proxy-secret".to_string();
+
+        save_rmule_toml_atomic(&path, &cfg).expect("atomic save");
+        assert!(path.is_file());
+        assert!(!path.with_extension("tmp").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "rmule.toml must be owner-only 0600");
+        }
+
+        let (loaded, loaded_path) = load_rmule_config(tmp.path());
+        assert_eq!(loaded_path.as_deref(), Some(path.as_path()));
+        assert_eq!(loaded.ec_password, "super-secret-ec-pass");
+        assert_eq!(loaded.proxy_password, "proxy-secret");
+    }
 }

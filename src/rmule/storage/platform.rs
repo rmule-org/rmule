@@ -165,6 +165,35 @@ pub fn atomic_replace(tmp: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
+/// Atomically writes `bytes` to `dest` via a sibling `.tmp` file with owner-only permissions
+/// (`0600` on Unix) before writing, durably syncing, and atomically renaming into place.
+pub fn write_private_file_atomic(dest: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension("tmp");
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&tmp)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+    }
+    file.write_all(bytes)?;
+    sync_file_durable(&file)?;
+    drop(file);
+    atomic_replace(&tmp, dest)
+}
+
 /// Returns true if an `io::Error` indicates a cross-volume / cross-device rename error
 /// (`EXDEV` on Unix, `ERROR_NOT_SAME_DEVICE` on Windows).
 pub fn is_cross_device_error(err: &io::Error) -> bool {
