@@ -126,8 +126,11 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
             && !parent.as_os_str().is_empty()
         {
             let dir = File::open(parent)?;
-            // Ignore EINVAL on filesystems that don't support dir fsync (e.g. certain virtual FS)
-            let _ = dir.sync_all();
+            if let Err(e) = dir.sync_all()
+                && e.raw_os_error() != Some(libc::EINVAL)
+            {
+                return Err(e);
+            }
         }
         Ok(())
     }

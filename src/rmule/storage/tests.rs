@@ -597,6 +597,51 @@ fn test_part_store_coalesce_preserves_trailing_bytes_on_same_offset_shorter_writ
 }
 
 #[test]
+fn test_part_store_retries_buffered_writes_after_io_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = b"buffered part data";
+    let mut snap = RmdlSnapshot {
+        flags: 0,
+        status: DownloadStatus::Downloading,
+        priority: Priority::Normal,
+        category: 0,
+        file_size: data.len() as u64,
+        ed2k_md4: ed2k::md4_digest(data),
+        created_at: 0,
+        updated_at: 0,
+        last_seen_complete: 0,
+        transferred_bytes: 0,
+        file_name: "retry.bin".into(),
+        target_dir: String::new(),
+        file_type: "Any".into(),
+        part_file_alias: None,
+        aich_hash: None,
+        blake3_root: None,
+        ed2k_part_hashes: Vec::new(),
+        blake3_chunk_hashes: Vec::new(),
+        bitmap: TransferBitmap::new(data.len() as u64),
+        cached_peers: Vec::new(),
+        raw_tags: Vec::new(),
+    };
+    let mut store = PartStore::open(tmp.path(), &snap).unwrap();
+    store.flush_durable(&mut snap).unwrap();
+    store.replace_file_for_test(std::fs::File::open(store.part_path()).unwrap());
+    store.write_slice(0, data, &mut snap).unwrap();
+    assert!(store.flush_durable(&mut snap).is_err());
+    assert_eq!(load_rmdl(store.rmdl_path()).unwrap().bitmap.completed_bytes(), 0);
+
+    let writable = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(store.part_path())
+        .unwrap();
+    store.replace_file_for_test(writable);
+    store.flush_durable(&mut snap).unwrap();
+    assert_eq!(std::fs::read(store.part_path()).unwrap(), data);
+    assert_eq!(load_rmdl(store.rmdl_path()).unwrap().bitmap.completed_bytes(), data.len() as u64);
+}
+
+#[test]
 fn test_part_store_refuses_to_overwrite_verified_chunk() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let temp_dir = tmp.path().join("temp");

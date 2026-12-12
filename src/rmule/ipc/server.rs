@@ -142,7 +142,16 @@ impl DaemonState {
         if temp_dir.is_dir() {
             let (loaded, warnings) = load_rmdl_directory(&temp_dir);
             let count = loaded.len();
-            for (path, snap) in loaded {
+            for (path, mut snap) in loaded {
+                if snap.status != DownloadStatus::Complete
+                    && let Err(e) = PartStore::recover_snapshot(&temp_dir, &mut snap)
+                {
+                    state.push_log(
+                        LogLevel::Warning,
+                        "RMDF",
+                        format!("Failed to reconcile {}: {e}", path.display()),
+                    );
+                }
                 let id = state.alloc_id();
                 state.downloads.push(snap.to_download_item(id, Some(path)));
             }
@@ -1850,7 +1859,11 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
         let file_name = snap.file_name.clone();
         let file_size = snap.file_size;
 
-        let mut store = match PartStore::open(&temp_dir, &snap) {
+        let store = match PartStore::open(&temp_dir, &snap).and_then(|mut store| {
+            store.rescue_completed_chunks(&mut snap)?;
+            store.flush_durable(&mut snap)?;
+            Ok(store)
+        }) {
             Ok(mut s) => {
                 s.set_durable_flush_interval(Duration::from_secs(rmdf_flush_secs));
                 s.set_coalesce_limit(rmdf_coalesce_bytes);
@@ -1864,13 +1877,19 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                     st.push_log(
                         LogLevel::Error,
                         "Download",
-                        format!("Failed opening RMDF .rmpart for {file_name}: {e}"),
+                        format!("Failed to prepare RMDF data for {file_name}: {e}"),
                     );
                 }
                 return;
             }
         };
-        let _ = store.flush_durable(&mut snap);
+        if let Ok(mut st) = rt.state.lock()
+            && let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id)
+        {
+            dl.completed_bytes = snap.bitmap.completed_bytes();
+            dl.gaps = snap.bitmap.to_emule_gaps();
+            dl.bitmap = Some(snap.bitmap.clone());
+        }
 
         let shared = Arc::new(Mutex::new(network::SharedDownloadContext {
             store,
@@ -2138,7 +2157,6 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                                             dl.transferred = cur_snap.transferred_bytes;
                                             dl.completed_bytes = cur_snap.bitmap.completed_bytes();
                                             dl.gaps = cur_snap.bitmap.to_emule_gaps();
-                                            dl.bitmap = Some(cur_snap.bitmap.clone());
                                             last_ui_sync = Instant::now();
                                         }
                                     }
@@ -2188,8 +2206,8 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                 // Durable flush after each round
                 if let Ok(mut ctx) = shared.lock() {
                     let network::SharedDownloadContext { store, snap, .. } = &mut *ctx;
-                    let _ = store.flush_durable(snap);
-                    if let Ok(mut st) = rt.state.lock()
+                    if store.flush_durable(snap).is_ok()
+                        && let Ok(mut st) = rt.state.lock()
                         && let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id)
                     {
                         dl.transferred = snap.transferred_bytes;
@@ -2238,6 +2256,24 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
         };
         let mut store = ctx.store;
         let mut snap = ctx.snap;
+
+        if store.is_dirty()
+            && let Err(e) = store.flush_durable(&mut snap)
+        {
+            if let Ok(mut st) = rt.state.lock() {
+                if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id) {
+                    if let Some(bitmap) = &dl.bitmap {
+                        dl.completed_bytes = bitmap.completed_bytes();
+                        dl.gaps = bitmap.to_emule_gaps();
+                    }
+                    dl.status = DownloadStatus::Error(e.to_string());
+                    dl.speed_bps = 0;
+                    dl.sources_active = 0;
+                }
+                st.push_log(LogLevel::Error, "RMDF", format!("Failed to flush {file_name}: {e}"));
+            }
+            return;
+        }
 
         // 3. Verify MD4 & Atomically Finalize if all bytes downloaded!
         if snap.bitmap.completed_bytes() >= file_size && file_size > 0 {
