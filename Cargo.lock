@@ -5747,6 +5747,7 @@ dependencies = [
  "cocoa",
  "gpui-kit",
  "libc",
+ "miniz_oxide 0.8.9",
  "objc",
  "serde",
  "serde_json",
