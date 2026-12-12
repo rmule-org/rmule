@@ -518,6 +518,7 @@ pub struct DaemonRuntime {
     pub download_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub found_sources: Arc<Mutex<HashMap<[u8; 16], Vec<(Ipv4Addr, u16)>>>>,
     pub upload_ctrl: Arc<network::UploadController>,
+    pub server_connect_lock: Mutex<()>,
 }
 
 pub struct DaemonServer {
@@ -543,6 +544,7 @@ impl DaemonServer {
                 upload_ctrl: Arc::new(network::UploadController::new(
                     network::DEFAULT_UPLOAD_SLOTS,
                 )),
+                server_connect_lock: Mutex::new(()),
             }),
         }
     }
@@ -1360,8 +1362,24 @@ fn connect_single_server(id: u64, rt: &Arc<DaemonRuntime>) -> Option<(bool, Stri
     Some((res.reachable, res.message))
 }
 
-fn ensure_server_connected_for_work(rt: &Arc<DaemonRuntime>) -> bool {
-    if rt.server_tx.lock().ok().and_then(|g| g.as_ref().map(|_| ())).is_some() {
+pub(crate) fn ensure_server_connected_for_work(rt: &Arc<DaemonRuntime>) -> bool {
+    if rt
+        .server_tx
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|_| ()))
+        .is_some()
+    {
+        return true;
+    }
+    let _connect_guard = rt.server_connect_lock.lock().unwrap();
+    if rt
+        .server_tx
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|_| ()))
+        .is_some()
+    {
         return true;
     }
     let candidates: Vec<u64> = {
