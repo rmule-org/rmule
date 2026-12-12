@@ -778,7 +778,11 @@ fn parse_one_search_entry(
     let mut sources: u32 = 0;
     let mut complete_sources: u32 = 0;
 
-    for _ in 0..ntags.min(64) {
+    if ntags > 512 {
+        return None;
+    }
+
+    for _ in 0..ntags {
         if pos >= body.len() {
             break;
         }
@@ -810,6 +814,12 @@ fn parse_one_search_entry(
         let mut int_val: Option<u64> = None;
 
         match base_type {
+            0x01 => {
+                if pos + 16 > body.len() {
+                    return None;
+                }
+                pos += 16;
+            }
             0x02 => {
                 if pos + 2 > body.len() {
                     return None;
@@ -840,6 +850,41 @@ fn parse_one_search_entry(
                 }
                 pos += 4;
             }
+            0x05 => {
+                if pos + 1 > body.len() {
+                    return None;
+                }
+                int_val = Some(u64::from(body[pos]));
+                pos += 1;
+            }
+            0x06 => {
+                if pos + 2 > body.len() {
+                    return None;
+                }
+                let bits = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
+                let blen = (bits / 8) + 1;
+                pos += 2;
+                if pos + blen > body.len() {
+                    return None;
+                }
+                pos += blen;
+            }
+            0x07 => {
+                if pos + 4 > body.len() {
+                    return None;
+                }
+                let blen = u32::from_le_bytes([
+                    body[pos],
+                    body[pos + 1],
+                    body[pos + 2],
+                    body[pos + 3],
+                ]) as usize;
+                pos += 4;
+                if pos + blen > body.len() {
+                    return None;
+                }
+                pos += blen;
+            }
             0x08 => {
                 if pos + 2 > body.len() {
                     return None;
@@ -853,6 +898,17 @@ fn parse_one_search_entry(
                 }
                 int_val = Some(u64::from(body[pos]));
                 pos += 1;
+            }
+            0x0A => {
+                if pos + 1 > body.len() {
+                    return None;
+                }
+                let blen = body[pos] as usize;
+                pos += 1;
+                if pos + blen > body.len() {
+                    return None;
+                }
+                pos += blen;
             }
             0x0B => {
                 if pos + 8 > body.len() {

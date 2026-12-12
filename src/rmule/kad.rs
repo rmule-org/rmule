@@ -281,6 +281,12 @@ fn parse_kad2_search_res(body: &[u8]) -> Vec<SearchResult> {
             let mut s_val = None;
             let mut u_val = None;
             match ttype {
+                0x01 => {
+                    if pos + 16 > body.len() {
+                        return out;
+                    }
+                    pos += 16;
+                }
                 0x02 => {
                     if pos + 2 > body.len() {
                         return out;
@@ -311,6 +317,41 @@ fn parse_kad2_search_res(body: &[u8]) -> Vec<SearchResult> {
                     }
                     pos += 4;
                 }
+                0x05 => {
+                    if pos + 1 > body.len() {
+                        return out;
+                    }
+                    u_val = Some(u64::from(body[pos]));
+                    pos += 1;
+                }
+                0x06 => {
+                    if pos + 2 > body.len() {
+                        return out;
+                    }
+                    let bits = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
+                    let blen = (bits / 8) + 1;
+                    pos += 2;
+                    if pos + blen > body.len() {
+                        return out;
+                    }
+                    pos += blen;
+                }
+                0x07 => {
+                    if pos + 4 > body.len() {
+                        return out;
+                    }
+                    let blen = u32::from_le_bytes([
+                        body[pos],
+                        body[pos + 1],
+                        body[pos + 2],
+                        body[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    if pos + blen > body.len() {
+                        return out;
+                    }
+                    pos += blen;
+                }
                 0x08 => {
                     if pos + 2 > body.len() {
                         return out;
@@ -324,6 +365,17 @@ fn parse_kad2_search_res(body: &[u8]) -> Vec<SearchResult> {
                     }
                     u_val = Some(u64::from(body[pos]));
                     pos += 1;
+                }
+                0x0A => {
+                    if pos + 1 > body.len() {
+                        return out;
+                    }
+                    let blen = body[pos] as usize;
+                    pos += 1;
+                    if pos + blen > body.len() {
+                        return out;
+                    }
+                    pos += blen;
                 }
                 0x0B => {
                     if pos + 8 > body.len() {
@@ -387,6 +439,20 @@ fn parse_kad2_search_res(body: &[u8]) -> Vec<SearchResult> {
     out
 }
 
+/// Tokenizes a Kad search query using eMule's standard keyword delimiters and full Unicode
+/// lowercasing (`KadGetKeywordHash` compatibility).
+pub fn tokenize_kad_keywords(query: &str) -> Vec<String> {
+    const DELIMS: &[char] = &[
+        ' ', '.', ',', ':', ';', '/', '\\', '(', ')', '[', ']', '{', '}', '-', '_', '=', '!', '@',
+        '#', '$', '%', '^', '&', '*', '+', '~', '\'', '"', '<', '>', '?', '|',
+    ];
+    query
+        .split(|c: char| c.is_whitespace() || DELIMS.contains(&c))
+        .map(|s| s.to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 /// Performs an iterative Kademlia2 XOR-distance lookup (`KADEMLIA2_REQ` 0x21 -> `0x29`)
 /// followed by `KADEMLIA2_SEARCH_KEY_REQ` (0x33) on the closest nodes, streaming progress and results.
 pub fn run_kad2_keyword_search<F>(
@@ -398,15 +464,15 @@ pub fn run_kad2_keyword_search<F>(
 ) where
     F: FnMut(u8, String, Vec<SearchResult>),
 {
-    let keyword = query
-        .split_whitespace()
-        .next()
-        .unwrap_or(query)
-        .to_ascii_lowercase();
-    if keyword.is_empty() {
+    let keywords = tokenize_kad_keywords(query);
+    let Some(primary_keyword) = keywords
+        .iter()
+        .find(|k| k.chars().count() >= 3)
+        .or_else(|| keywords.first())
+    else {
         on_update(100, "Empty Kad keyword.".to_string(), Vec::new());
         return;
-    }
+    };
 
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
         on_update(100, "Failed to bind local UDP socket for Kad2 search.".to_string(), Vec::new());
@@ -414,7 +480,7 @@ pub fn run_kad2_keyword_search<F>(
     };
     let _ = sock.set_read_timeout(Some(Duration::from_millis(160)));
 
-    let target = kad_id_from_md4(&md4_digest(keyword.as_bytes()));
+    let target = kad_id_from_md4(&md4_digest(primary_keyword.as_bytes()));
     let mut table: HashMap<[u8; 16], KadNode> = HashMap::new();
     for n in seed_nodes {
         table.insert(n.kad_id, n.clone());
@@ -507,7 +573,12 @@ pub fn run_kad2_keyword_search<F>(
                     {
                         let parsed = parse_kad2_search_res(&body);
                         for r in parsed {
-                            if file_type == "All" || r.file_type.eq_ignore_ascii_case(file_type) {
+                            let fname_lower = r.file_name.to_lowercase();
+                            let matches_all_terms =
+                                keywords.iter().all(|kw| fname_lower.contains(kw.as_str()));
+                            if matches_all_terms
+                                && (file_type == "All" || r.file_type.eq_ignore_ascii_case(file_type))
+                            {
                                 batch.push(r);
                             }
                         }
@@ -582,6 +653,12 @@ pub fn parse_kad2_source_res(body: &[u8]) -> Vec<(Ipv4Addr, u16)> {
 
             let mut u_val: Option<u64> = None;
             match ttype {
+                0x01 => {
+                    if pos + 16 > body.len() {
+                        return out;
+                    }
+                    pos += 16;
+                }
                 0x02 => {
                     if pos + 2 > body.len() {
                         return out;
@@ -611,6 +688,41 @@ pub fn parse_kad2_source_res(body: &[u8]) -> Vec<(Ipv4Addr, u16)> {
                     }
                     pos += 4;
                 }
+                0x05 => {
+                    if pos + 1 > body.len() {
+                        return out;
+                    }
+                    u_val = Some(u64::from(body[pos]));
+                    pos += 1;
+                }
+                0x06 => {
+                    if pos + 2 > body.len() {
+                        return out;
+                    }
+                    let bits = u16::from_le_bytes([body[pos], body[pos + 1]]) as usize;
+                    let blen = (bits / 8) + 1;
+                    pos += 2;
+                    if pos + blen > body.len() {
+                        return out;
+                    }
+                    pos += blen;
+                }
+                0x07 => {
+                    if pos + 4 > body.len() {
+                        return out;
+                    }
+                    let blen = u32::from_le_bytes([
+                        body[pos],
+                        body[pos + 1],
+                        body[pos + 2],
+                        body[pos + 3],
+                    ]) as usize;
+                    pos += 4;
+                    if pos + blen > body.len() {
+                        return out;
+                    }
+                    pos += blen;
+                }
                 0x08 => {
                     if pos + 2 > body.len() {
                         return out;
@@ -624,6 +736,17 @@ pub fn parse_kad2_source_res(body: &[u8]) -> Vec<(Ipv4Addr, u16)> {
                     }
                     u_val = Some(u64::from(body[pos]));
                     pos += 1;
+                }
+                0x0A => {
+                    if pos + 1 > body.len() {
+                        return out;
+                    }
+                    let blen = body[pos] as usize;
+                    pos += 1;
+                    if pos + blen > body.len() {
+                        return out;
+                    }
+                    pos += blen;
                 }
                 0x0B => {
                     if pos + 8 > body.len() {
@@ -828,5 +951,39 @@ mod tests {
 
         // Invalid/corrupted 0xE5 stream returns None safely
         assert!(decode_kad_udp_packet(&[OP_KADEMLIAPACKEDPROT, 0x3B, 0xFF, 0x00, 0x11]).is_none());
+    }
+
+    #[test]
+    fn test_kad_bsob_hash_blob_tags_and_unicode_keyword_tokenization() {
+        assert_eq!(
+            tokenize_kad_keywords("Ubuntu-24.04_LTS (Über).iso"),
+            vec!["ubuntu", "24", "04", "lts", "über", "iso"]
+        );
+
+        // KADEMLIA2_SEARCH_RES with BSOB (0x0A), HASH (0x01), BOOL (0x05), BLOB (0x07) BEFORE filename
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0xAA; 16]); // sender_id
+        body.extend_from_slice(&[0xBB; 16]); // target_id
+        body.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+        body.extend_from_slice(&[0xCC; 16]); // file_hash
+        body.push(5); // tag_count = 5
+        // 1. BSOB tag (0x0A, len=3)
+        body.extend_from_slice(&[0x0A, 0x01, 0x00, 0xF0, 3, 1, 2, 3]);
+        // 2. HASH tag (0x01, 16 bytes)
+        body.extend_from_slice(&[0x01, 0x01, 0x00, 0xF1]);
+        body.extend_from_slice(&[0x55; 16]);
+        // 3. BOOL tag (0x05, 1 byte)
+        body.extend_from_slice(&[0x05, 0x01, 0x00, 0xF2, 1]);
+        // 4. BLOB tag (0x07, u32 len=2)
+        body.extend_from_slice(&[0x07, 0x01, 0x00, 0xF3, 2, 0, 0, 0, 0xDE, 0xAD]);
+        // 5. FT_FILENAME (0x02, 0x01)
+        let name = b"movie.mkv";
+        body.extend_from_slice(&[0x02, 0x01, 0x00, 0x01]);
+        body.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        body.extend_from_slice(name);
+
+        let res = parse_kad2_search_res(&body);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].file_name, "movie.mkv");
     }
 }
