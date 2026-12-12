@@ -382,3 +382,116 @@ fn test_source_reask_backoff_and_20_minute_cap() {
     assert_eq!(compute_source_reask_delay(false, 7), Duration::from_secs(1200));
     assert_eq!(compute_source_reask_delay(false, 99), Duration::from_secs(1200));
 }
+
+#[test]
+fn test_daemon_persists_servers_friends_cancelled_and_kad_across_restart() {
+    use std::net::Ipv4Addr;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config_dir = tmp.path().join("cfg");
+    let endpoint = tmp.path().join("rmuled_persist_test.sock");
+
+    // 1. Start daemon #1, mutate servers, friends, and cancelled_hashes, then shut down
+    {
+        let server = DaemonServer::new(endpoint.clone(), config_dir.clone());
+        let handle = std::thread::spawn(move || {
+            let _ = server.run_forever();
+        });
+        let client = IpcClient::new(endpoint.clone());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && client.call(RpcRequest::Ping).is_err() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        client
+            .call(RpcRequest::AddServer {
+                name: "Custom Persist Server".to_string(),
+                ip: Ipv4Addr::new(198, 51, 100, 42),
+                port: 4661,
+            })
+            .expect("add server");
+        client
+            .call(RpcRequest::AddFriend {
+                name: "Alice".to_string(),
+                ip: Ipv4Addr::new(203, 0, 113, 9),
+                port: 4662,
+            })
+            .expect("add friend");
+
+        // Add a paused download and remove it so its hash is recorded in cancelled_hashes
+        let mut cfg = match client.call(RpcRequest::GetState).expect("state") {
+            RpcResponse::State { snapshot, .. } => snapshot.config,
+            other => panic!("expected State, got {other:?}"),
+        };
+        cfg.temp_dir = tmp.path().join("temp").display().to_string();
+        cfg.add_downloads_paused = true;
+        client
+            .call(RpcRequest::UpdateConfig { config: cfg })
+            .expect("update cfg");
+        let hash_hex = "11223344556677889900AABBCCDDEEFF";
+        let dl_id = match client
+            .call(RpcRequest::AddEd2kLinks {
+                text: format!("ed2k://|file|cancel_me.bin|1024|{hash_hex}|/"),
+            })
+            .expect("add link")
+        {
+            RpcResponse::State { snapshot, .. } => snapshot
+                .downloads
+                .iter()
+                .find(|d| d.file_name == "cancel_me.bin")
+                .expect("dl")
+                .id,
+            other => panic!("expected State, got {other:?}"),
+        };
+        client
+            .call(RpcRequest::DownloadAction {
+                id: dl_id,
+                action: DownloadAction::Remove,
+            })
+            .expect("cancel dl");
+
+        client.call(RpcRequest::Shutdown).expect("shutdown 1");
+        let _ = handle.join();
+    }
+
+    assert!(config_dir.join("rmule_state.json").is_file());
+
+    // 2. Start daemon #2 on the same config_dir and verify everything survived
+    {
+        let server = DaemonServer::new(endpoint.clone(), config_dir);
+        let handle = std::thread::spawn(move || {
+            let _ = server.run_forever();
+        });
+        let client = IpcClient::new(endpoint);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && client.call(RpcRequest::Ping).is_err() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        match client.call(RpcRequest::GetState).expect("state 2") {
+            RpcResponse::State { snapshot, .. } => {
+                assert!(
+                    snapshot
+                        .servers
+                        .iter()
+                        .any(|s| s.name == "Custom Persist Server"
+                            && s.ip == Ipv4Addr::new(198, 51, 100, 42)),
+                    "custom server must survive restart"
+                );
+                assert!(
+                    snapshot.friends.iter().any(|f| f.name == "Alice"),
+                    "friend must survive restart"
+                );
+                assert!(
+                    !snapshot.cancelled_hashes.is_empty(),
+                    "cancelled_hashes must survive restart"
+                );
+                assert!(!snapshot.kad_nodes.is_empty());
+            }
+            other => panic!("expected State, got {other:?}"),
+        }
+
+        client.call(RpcRequest::Shutdown).expect("shutdown 2");
+        let _ = handle.join();
+    }
+}

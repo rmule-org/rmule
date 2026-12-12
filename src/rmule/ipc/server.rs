@@ -20,7 +20,9 @@ use crate::rmule::model::{
 use crate::rmule::network;
 use crate::rmule::storage::bitmap::TransferBitmap;
 use crate::rmule::storage::part_store::PartStore;
+use crate::rmule::storage::platform;
 use crate::rmule::storage::rmdf::{RmdlSnapshot, load_rmdl_directory, save_rmdl_atomic};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -29,6 +31,26 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+const PERSISTED_STATE_FILE: &str = "rmule_state.json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PersistedDaemonState {
+    version: u32,
+    identity: Option<ClientIdentity>,
+    categories: Vec<DownloadCategory>,
+    servers: Vec<ServerEntry>,
+    shared_files: Vec<SharedFile>,
+    aich_hashsets: Vec<AichHashSetEntry>,
+    kad_nodes: Vec<KadNode>,
+    credits: Vec<ClientCredit>,
+    cancelled_hashes: Vec<[u8; 16]>,
+    friends: Vec<FriendEntry>,
+    shared_dirs: Vec<String>,
+    server_urls: Vec<String>,
+    ip_filter_rules: Vec<IpFilterRule>,
+}
 
 pub struct DaemonState {
     pub started_at: Instant,
@@ -116,6 +138,9 @@ impl DaemonState {
                 format!("Loaded config from {}", conf_path.display()),
             );
         }
+
+        // Restore persisted daemon state (servers, shared files, friends, cancelled hashes, Kad nodes, etc.)
+        state.load_persisted_state_best_effort();
 
         // Auto-load any existing native RMDF v1.2 .rmdl tasks from configured TempDir
         let temp_dir = PathBuf::from(&state.config.temp_dir);
@@ -313,6 +338,7 @@ impl DaemonState {
             format!("{} ({} warning(s))", summary, data.report.warnings.len())
         };
         self.last_import_report = Some(data.report);
+        self.persist_state_best_effort();
         (msg, is_err)
     }
 
@@ -359,6 +385,106 @@ impl DaemonState {
         let _ = fs::create_dir_all(&self.config_dir);
         let toml_path = self.config_dir.join("rmule.toml");
         let _ = fs::write(toml_path, rmule_config::format_rmule_toml(&self.config));
+    }
+
+    pub fn load_persisted_state_best_effort(&mut self) {
+        let path = self.config_dir.join(PERSISTED_STATE_FILE);
+        let Ok(text) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(mut saved) = serde_json::from_str::<PersistedDaemonState>(&text) else {
+            self.push_log(
+                LogLevel::Warning,
+                "State",
+                format!("Ignoring corrupted state file {}", path.display()),
+            );
+            return;
+        };
+        if saved.identity.is_some() {
+            self.identity = saved.identity;
+        }
+        if !saved.categories.is_empty() {
+            self.categories = saved.categories;
+        }
+        if !saved.servers.is_empty() {
+            for s in &mut saved.servers {
+                s.connected = false;
+            }
+            self.servers = saved.servers;
+        }
+        self.shared_files = saved.shared_files;
+        self.aich_hashsets = saved.aich_hashsets;
+        if !saved.kad_nodes.is_empty() {
+            self.kad_nodes = saved.kad_nodes;
+        }
+        self.credits = saved.credits;
+        self.cancelled_hashes = saved.cancelled_hashes;
+        self.friends = saved.friends;
+        self.shared_dirs = saved.shared_dirs;
+        if !saved.server_urls.is_empty() {
+            self.server_urls = saved.server_urls;
+        }
+        self.ip_filter_rules = saved.ip_filter_rules;
+
+        // Ensure next_id stays strictly above every restored ID
+        let max_id = self
+            .servers
+            .iter()
+            .map(|s| s.id)
+            .chain(self.shared_files.iter().map(|f| f.id))
+            .chain(self.friends.iter().map(|f| f.id))
+            .max()
+            .unwrap_or(0);
+        if self.next_id <= max_id {
+            self.next_id = max_id + 1;
+        }
+        self.push_log(
+            LogLevel::Info,
+            "State",
+            format!(
+                "Restored daemon state ({} servers, {} shared, {} friends, {} Kad nodes, {} cancelled).",
+                self.servers.len(),
+                self.shared_files.len(),
+                self.friends.len(),
+                self.kad_nodes.len(),
+                self.cancelled_hashes.len()
+            ),
+        );
+    }
+
+    pub fn persist_state_best_effort(&self) {
+        let _ = fs::create_dir_all(&self.config_dir);
+        let dest = self.config_dir.join(PERSISTED_STATE_FILE);
+        let tmp = self.config_dir.join(format!("{PERSISTED_STATE_FILE}.tmp"));
+        let payload = PersistedDaemonState {
+            version: 1,
+            identity: self.identity.clone(),
+            categories: self.categories.clone(),
+            servers: self.servers.clone(),
+            shared_files: self.shared_files.clone(),
+            aich_hashsets: self.aich_hashsets.clone(),
+            kad_nodes: self.kad_nodes.clone(),
+            credits: self.credits.clone(),
+            cancelled_hashes: self.cancelled_hashes.clone(),
+            friends: self.friends.clone(),
+            shared_dirs: self.shared_dirs.clone(),
+            server_urls: self.server_urls.clone(),
+            ip_filter_rules: self.ip_filter_rules.clone(),
+        };
+        let Ok(json) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        if let Ok(mut f) = fs::File::create(&tmp)
+            && f.write_all(&json).is_ok()
+            && platform::sync_file_durable(&f).is_ok()
+        {
+            drop(f);
+            if platform::atomic_replace(&tmp, &dest).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
     }
 }
 
@@ -505,11 +631,12 @@ impl DaemonServer {
             }
         }
 
-        // Cleanly persist RMDF snapshots & config on graceful shutdown
+        // Cleanly persist RMDF snapshots, state, & config on graceful shutdown
         if let Ok(mut guard) = self.runtime.state.lock() {
             if !guard.downloads.is_empty() {
                 let _ = guard.save_all_rmdl();
             }
+            guard.persist_state_best_effort();
             guard.persist_config_best_effort();
         }
         Ok(())
@@ -1968,6 +2095,7 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                             }
                         }
                         st.downloads.retain(|d| d.id != id);
+                        st.persist_state_best_effort();
                     }
                 }
             }
@@ -2121,6 +2249,7 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
         RpcRequest::RemoveServer { id } => {
             let mut st = state_lock.lock().unwrap();
             st.servers.retain(|s| s.id != id);
+            st.persist_state_best_effort();
             RpcResponse::State {
                 message: None,
                 is_error: false,
@@ -2521,6 +2650,7 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
         RpcRequest::RemoveSharedFile { id } => {
             let mut st = state_lock.lock().unwrap();
             st.shared_files.retain(|f| f.id != id);
+            st.persist_state_best_effort();
             RpcResponse::State {
                 message: None,
                 is_error: false,
@@ -3052,6 +3182,7 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                 );
                 format!("Added {display} to Friends.")
             };
+            st.persist_state_best_effort();
             RpcResponse::State {
                 message: Some(msg),
                 is_error: false,
