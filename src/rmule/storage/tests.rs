@@ -340,3 +340,74 @@ fn test_disk_space_guard_threshold() {
         .expect_err("expected disk guard to trip");
     assert!(err.contains("Disk space protection active"));
 }
+
+#[test]
+fn test_sanitize_file_name_windows_reserved_and_edge_cases() {
+    use crate::rmule::storage::part_store::sanitize_file_name;
+
+    assert_eq!(sanitize_file_name("CON"), "_CON");
+    assert_eq!(sanitize_file_name("nul.txt"), "_nul.txt");
+    assert_eq!(sanitize_file_name("COM1.bin"), "_COM1.bin");
+    assert_eq!(sanitize_file_name("LPT9"), "_LPT9");
+    assert_eq!(sanitize_file_name("report.pdf...  "), "report.pdf");
+    assert_eq!(sanitize_file_name(".."), "rmule_download.bin");
+    assert_eq!(sanitize_file_name("a/b\\c:d\x07.txt"), "a_b_c_d_.txt");
+
+    let long_name = format!("{}.mkv", "测".repeat(100));
+    let sanitized = sanitize_file_name(&long_name);
+    assert!(sanitized.len() <= 255);
+    assert!(sanitized.ends_with(".mkv"));
+}
+
+#[test]
+fn test_finalize_preserves_existing_file_with_numeric_suffix() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let temp_dir = tmp.path().join("temp");
+    let incoming_dir = tmp.path().join("incoming");
+    std::fs::create_dir_all(&incoming_dir).expect("create incoming");
+
+    // Pre-existing file with the same name must never be overwritten
+    let existing = incoming_dir.join("movie.mkv");
+    std::fs::write(&existing, b"original-user-file").expect("write existing");
+
+    let make_snap = |payload: &[u8]| RmdlSnapshot {
+        flags: 0,
+        status: DownloadStatus::Downloading,
+        priority: Priority::Normal,
+        category: 0,
+        file_size: payload.len() as u64,
+        ed2k_md4: ed2k::md4_digest(payload),
+        created_at: 1000,
+        updated_at: 1000,
+        last_seen_complete: 0,
+        transferred_bytes: 0,
+        file_name: "movie.mkv".to_string(),
+        target_dir: temp_dir.display().to_string(),
+        file_type: "Video".to_string(),
+        part_file_alias: None,
+        aich_hash: None,
+        blake3_root: None,
+        ed2k_part_hashes: Vec::new(),
+        blake3_chunk_hashes: Vec::new(),
+        bitmap: TransferBitmap::new(payload.len() as u64),
+        cached_peers: Vec::new(),
+        raw_tags: Vec::new(),
+    };
+
+    let payload1 = b"new-download-1";
+    let mut snap1 = make_snap(payload1);
+    let mut store1 = PartStore::open(&temp_dir, &snap1).expect("open store1");
+    store1.write_slice(0, payload1, &mut snap1).expect("write1");
+    let final1 = store1.finalize(&mut snap1, &incoming_dir).expect("finalize1");
+    assert_eq!(final1, incoming_dir.join("movie(1).mkv"));
+    assert_eq!(std::fs::read(&existing).unwrap(), b"original-user-file");
+    assert_eq!(std::fs::read(&final1).unwrap(), payload1);
+
+    let payload2 = b"new-download-2";
+    let mut snap2 = make_snap(payload2);
+    let mut store2 = PartStore::open(&temp_dir, &snap2).expect("open store2");
+    store2.write_slice(0, payload2, &mut snap2).expect("write2");
+    let final2 = store2.finalize(&mut snap2, &incoming_dir).expect("finalize2");
+    assert_eq!(final2, incoming_dir.join("movie(2).mkv"));
+    assert_eq!(std::fs::read(&final2).unwrap(), payload2);
+}

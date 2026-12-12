@@ -304,31 +304,39 @@ impl PartStore {
 
         fs::create_dir_all(incoming_dir)?;
         let safe_name = sanitize_file_name(&snap.file_name);
-        let target_path = incoming_dir.join(&safe_name);
+        let target_path = reserve_unique_target_path(incoming_dir, &safe_name)?;
 
         // Close handle before rename (required on Windows!)
         drop(self.file);
 
-        match fs::rename(&self.part_path, &target_path) {
+        let move_res: RmdfResult<()> = match fs::rename(&self.part_path, &target_path) {
             Ok(()) => {
                 platform::sync_parent_dir(&target_path)?;
+                Ok(())
             }
             Err(e) if platform::is_cross_device_error(&e) => {
                 if let Ok(avail) = platform::available_disk_space_bytes(incoming_dir)
                     && avail < snap.file_size.saturating_add(16 * 1024 * 1024)
                 {
-                    return Err(RmdfError::Io(io::Error::new(
+                    Err(RmdfError::Io(io::Error::new(
                         io::ErrorKind::StorageFull,
                         format!(
                             "Insufficient free space on incoming volume ({} bytes free, need {})",
                             avail, snap.file_size
                         ),
-                    )));
+                    )))
+                } else {
+                    copy_file_atomic(&self.part_path, &target_path)?;
+                    let _ = fs::remove_file(&self.part_path);
+                    Ok(())
                 }
-                copy_file_atomic(&self.part_path, &target_path)?;
-                let _ = fs::remove_file(&self.part_path);
             }
-            Err(e) => return Err(RmdfError::Io(e)),
+            Err(e) => Err(RmdfError::Io(e)),
+        };
+
+        if let Err(e) = move_res {
+            let _ = fs::remove_file(&target_path);
+            return Err(e);
         }
 
         let _ = fs::remove_file(&self.rmdl_path);
@@ -344,18 +352,24 @@ fn copy_file_atomic(src: &Path, dest: &Path) -> io::Result<()> {
         .unwrap_or("download.bin");
     let tmp = dest.with_file_name(format!(".{file_name}.rmtmp"));
 
-    let mut reader = File::open(src)?;
-    let mut writer = File::create(&tmp)?;
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let write_res: io::Result<()> = (|| {
+        let mut reader = File::open(src)?;
+        let mut writer = File::create(&tmp)?;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
         }
-        writer.write_all(&buf[..n])?;
+        platform::sync_file_durable(&writer)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    platform::sync_file_durable(&writer)?;
-    drop(writer);
 
     if let Err(e) = platform::atomic_replace(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
@@ -364,19 +378,117 @@ fn copy_file_atomic(src: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Prevents path traversal if a remote filename contains `/` or `\` across OSes.
-fn sanitize_file_name(name: &str) -> String {
+/// Atomically reserves a non-existing path in `dir`, appending `(1)`, `(2)`, ... before the
+/// extension on collision so an existing completed file is never overwritten.
+fn reserve_unique_target_path(dir: &Path, safe_name: &str) -> io::Result<PathBuf> {
+    let (stem, ext) = split_stem_and_ext(safe_name);
+    for idx in 0u32..10_000 {
+        let candidate = if idx == 0 {
+            dir.join(safe_name)
+        } else if ext.is_empty() {
+            dir.join(format!("{stem}({idx})"))
+        } else {
+            dir.join(format!("{stem}({idx}).{ext}"))
+        };
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(_) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        format!("Too many filename collisions for {safe_name}"),
+    ))
+}
+
+fn split_stem_and_ext(name: &str) -> (&str, &str) {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => (&name[..dot], &name[dot + 1..]),
+        _ => (name, ""),
+    }
+}
+
+fn is_windows_reserved_stem(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Sanitizes an untrusted remote filename for macOS, Linux, and Windows filesystems.
+pub(crate) fn sanitize_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
-        .map(|c| match c {
-            '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
-            other => other,
+        .map(|c| {
+            if c.is_control()
+                || matches!(c, '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+            {
+                '_'
+            } else {
+                c
+            }
         })
         .collect();
-    let trimmed = cleaned.trim();
+    let trimmed = cleaned.trim_start().trim_end_matches([' ', '.']);
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        "rmule_download.bin".to_string()
+        return "rmule_download.bin".to_string();
+    }
+
+    let first_stem = trimmed.split('.').next().unwrap_or(trimmed);
+    let mut safe = if is_windows_reserved_stem(first_stem) {
+        format!("_{trimmed}")
     } else {
         trimmed.to_string()
+    };
+
+    if safe.len() > 255 {
+        let (stem, ext) = split_stem_and_ext(&safe);
+        let ext_bytes = if ext.is_empty() || ext.len() > 32 {
+            0
+        } else {
+            ext.len() + 1
+        };
+        let max_stem = 255 - ext_bytes;
+        let mut end = 0usize;
+        for (i, ch) in stem.char_indices() {
+            if i + ch.len_utf8() > max_stem {
+                break;
+            }
+            end = i + ch.len_utf8();
+        }
+        let truncated_stem = stem[..end].trim_end_matches([' ', '.']);
+        safe = if ext_bytes > 0 {
+            format!("{truncated_stem}.{ext}")
+        } else {
+            truncated_stem.to_string()
+        };
+        if safe.is_empty() {
+            return "rmule_download.bin".to_string();
+        }
     }
+
+    safe
 }
