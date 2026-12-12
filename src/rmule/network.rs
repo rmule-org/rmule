@@ -1854,7 +1854,13 @@ where
                                                 );
                                                 hashes.push(h);
                                             }
-                                            ctx.snap.ed2k_part_hashes = hashes;
+                                            if crate::rmule::ed2k::verify_ed2k_hashset(
+                                                file_size,
+                                                &file_hash,
+                                                &hashes,
+                                            ) {
+                                                ctx.snap.ed2k_part_hashes = hashes;
+                                            }
                                         }
                                     }
                                 }

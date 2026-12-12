@@ -2167,13 +2167,16 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
 
         // 3. Verify MD4 & Atomically Finalize if all bytes downloaded!
         if snap.bitmap.completed_bytes() >= file_size && file_size > 0 {
-            let mut all_ok = true;
-            for c in 0..snap.bitmap.chunk_count {
-                if snap.bitmap.chunk_count == 1 || c < snap.ed2k_part_hashes.len() {
+            let mut all_ok = if snap.bitmap.chunk_count > 1 {
+                ed2k::verify_ed2k_hashset(file_size, &file_hash, &snap.ed2k_part_hashes)
+            } else {
+                true
+            };
+            if all_ok {
+                for c in 0..snap.bitmap.chunk_count {
                     match store.verify_chunk(c, &mut snap) {
                         Ok(true) => {}
-                        Ok(false) => all_ok = false,
-                        Err(_) => all_ok = false,
+                        Ok(false) | Err(_) => all_ok = false,
                     }
                 }
             }
