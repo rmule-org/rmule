@@ -100,6 +100,17 @@ impl PartStore {
                 snap.file_size
             )));
         }
+        if snap.bitmap.chunk_size > 0 {
+            let first_chunk = (offset / snap.bitmap.chunk_size) as usize;
+            let last_chunk = ((end - 1) / snap.bitmap.chunk_size) as usize;
+            for c in first_chunk..=last_chunk {
+                if snap.bitmap.chunk_state(c) == RmdfChunkState::Verified {
+                    return Err(RmdfError::Corrupted(format!(
+                        "Refusing to overwrite already-verified chunk {c}"
+                    )));
+                }
+            }
+        }
 
         // Merge with all overlapping or contiguous buffered slices so a shorter or overlapping
         // write at the same offset never drops previously buffered bytes.

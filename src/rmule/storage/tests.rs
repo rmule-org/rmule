@@ -595,3 +595,40 @@ fn test_part_store_coalesce_preserves_trailing_bytes_on_same_offset_shorter_writ
         .expect("finalize");
     assert_eq!(std::fs::read(final_path).unwrap(), expected);
 }
+
+#[test]
+fn test_part_store_refuses_to_overwrite_verified_chunk() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let temp_dir = tmp.path().join("temp");
+    let payload = vec![0x55u8; 2048];
+    let mut snap = RmdlSnapshot {
+        flags: 0,
+        status: DownloadStatus::Downloading,
+        priority: Priority::Normal,
+        category: 0,
+        file_size: payload.len() as u64,
+        ed2k_md4: ed2k::md4_digest(&payload),
+        created_at: 1000,
+        updated_at: 1000,
+        last_seen_complete: 0,
+        transferred_bytes: 0,
+        file_name: "verified_guard.bin".to_string(),
+        target_dir: temp_dir.display().to_string(),
+        file_type: "Any".to_string(),
+        part_file_alias: None,
+        aich_hash: None,
+        blake3_root: None,
+        ed2k_part_hashes: Vec::new(),
+        blake3_chunk_hashes: Vec::new(),
+        bitmap: TransferBitmap::new(payload.len() as u64),
+        cached_peers: Vec::new(),
+        raw_tags: Vec::new(),
+    };
+    let mut store = PartStore::open(&temp_dir, &snap).expect("open store");
+    store.write_slice(0, &payload, &mut snap).expect("write");
+    assert!(store.verify_chunk(0, &mut snap).expect("verify"));
+
+    // Subsequent write into the verified chunk must be rejected
+    let err = store.write_slice(0, &[0xFF; 16], &mut snap);
+    assert!(err.is_err(), "overwriting a verified chunk must fail");
+}
