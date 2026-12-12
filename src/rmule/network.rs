@@ -53,6 +53,9 @@ pub const HIGH_ID_THRESHOLD: u32 = 16_777_216;
 /// Compatible client version tag (`CT_EMULE_VERSION` 0xFB): aMule 2.3.3.
 const CT_EMULE_VERSION_AMULE_233: u32 = (3 << 24) | (2 << 17) | (3 << 10) | (3 << 7);
 
+/// `CT_EMULE_MISCOPTIONS2` (0xFE): LargeFiles (>4 GiB, bit 4) | SupportCryptLayer (bit 7) | Kad2 (2).
+const CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT: u32 = (1 << 4) | (1 << 7) | 2;
+
 /// Server TCP capability flags (`CT_SERVER_FLAGS` 0x20):
 /// NEWTAGS (0x08) | UNICODE (0x10) | LARGEFILES (0x100) | RELATEDSEARCH (0x200) | TYPETAGINTEGER (0x400).
 /// Compression (0x01) is intentionally omitted so server messages & status arrive in plain 0xE3 framing.
@@ -1386,7 +1389,7 @@ fn build_peer_hello(nick: &str, client_port: u16, user_hash_override: Option<[u8
     body.extend_from_slice(&user_hash);
     body.extend_from_slice(&123_456u32.to_le_bytes()); // client_id
     body.extend_from_slice(&client_port.to_le_bytes());
-    body.extend_from_slice(&4u32.to_le_bytes()); // 4 tags (no compression advertised)
+    body.extend_from_slice(&5u32.to_le_bytes()); // 5 tags (includes LargeFiles >4 GiB; no compression)
 
     let _ = crate::rmule::amule::tag::write_tag(
         &mut body,
@@ -1403,6 +1406,10 @@ fn build_peer_hello(nick: &str, client_port: u16, user_hash_override: Option<[u8
     let _ = crate::rmule::amule::tag::write_tag(
         &mut body,
         &crate::rmule::amule::tag::MetTag::id_u32(0xFB, CT_EMULE_VERSION_AMULE_233),
+    );
+    let _ = crate::rmule::amule::tag::write_tag(
+        &mut body,
+        &crate::rmule::amule::tag::MetTag::id_u32(0xFE, CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT),
     );
     // Server IP (0) + Server Port (0)
     body.extend_from_slice(&0u32.to_le_bytes());
@@ -1712,12 +1719,29 @@ pub struct SharedDownloadContext {
 
 impl SharedDownloadContext {
     pub fn claim_next_blocks(&mut self, max_blocks: usize) -> Vec<(usize, u64, u64)> {
+        self.claim_next_blocks_for_peer(max_blocks, None)
+    }
+
+    /// Claims up to `max_blocks` unclaimed missing blocks that the peer actually has
+    /// according to its `OP_FILESTATUS` chunk bitmap (`peer_parts`).
+    pub fn claim_next_blocks_for_peer(
+        &mut self,
+        max_blocks: usize,
+        peer_parts: Option<&[bool]>,
+    ) -> Vec<(usize, u64, u64)> {
         let mut ranges = Vec::with_capacity(max_blocks);
+        let chunk_size = self.snap.bitmap.chunk_size.max(1);
         for b in 0..self.snap.bitmap.block_count {
             if !self.snap.bitmap.is_block_done(b)
                 && !self.claimed_blocks.contains(&b)
                 && let Some((s, e)) = self.snap.bitmap.block_byte_range(b)
             {
+                if let Some(parts) = peer_parts {
+                    let chunk_idx = (s / chunk_size) as usize;
+                    if !parts.get(chunk_idx).copied().unwrap_or(false) {
+                        continue;
+                    }
+                }
                 self.claimed_blocks.insert(b);
                 ranges.push((b, s, e));
                 if ranges.len() >= max_blocks {
@@ -1783,6 +1807,7 @@ where
     let mut total_downloaded = 0u64;
     let mut accepted = false;
     let mut hello_done = false;
+    let mut peer_available_parts: Option<Vec<bool>> = None;
     let started = Instant::now();
     let mut last_activity = Instant::now();
 
@@ -1904,7 +1929,7 @@ where
                                 let next = {
                                     let mut ctx = shared.lock().unwrap();
                                     ctx.release_blocks(&in_flight);
-                                    ctx.claim_next_blocks(3)
+                                    ctx.claim_next_blocks_for_peer(3, peer_available_parts.as_deref())
                                 };
                                 if !next.is_empty() {
                                     let req_ranges: Vec<(u64, u64)> =
@@ -2059,6 +2084,7 @@ where
                                     let ctx = shared.lock().unwrap();
                                     let expected_chunks = ctx.snap.bitmap.chunk_count;
                                     if let Some(parts) = parse_filestatus_parts(body, expected_chunks) {
+                                        peer_available_parts = Some(parts.clone());
                                         on_progress(
                                             PeerTransferUpdate {
                                                 peer_label: peer_label.clone(),
@@ -2102,7 +2128,10 @@ where
                                 .all(|&(b_idx, _, _)| ctx.snap.bitmap.is_block_done(b_idx))
                             {
                                 ctx.release_blocks(&in_flight);
-                                let next = ctx.claim_next_blocks(3);
+                                let next = ctx.claim_next_blocks_for_peer(
+                                    3,
+                                    peer_available_parts.as_deref(),
+                                );
                                 if next.is_empty() { None } else { Some(next) }
                             } else {
                                 None
@@ -2190,7 +2219,7 @@ pub fn build_peer_hello_answer(
     body.extend_from_slice(&user_hash);
     body.extend_from_slice(&0u32.to_le_bytes());
     body.extend_from_slice(&client_port.to_le_bytes());
-    body.extend_from_slice(&4u32.to_le_bytes());
+    body.extend_from_slice(&5u32.to_le_bytes());
     let _ = crate::rmule::amule::tag::write_tag(
         &mut body,
         &crate::rmule::amule::tag::MetTag::id_string(0x01, nick),
@@ -2206,6 +2235,10 @@ pub fn build_peer_hello_answer(
     let _ = crate::rmule::amule::tag::write_tag(
         &mut body,
         &crate::rmule::amule::tag::MetTag::id_u32(0xFB, CT_EMULE_VERSION_AMULE_233),
+    );
+    let _ = crate::rmule::amule::tag::write_tag(
+        &mut body,
+        &crate::rmule::amule::tag::MetTag::id_u32(0xFE, CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT),
     );
     body.extend_from_slice(&0u32.to_le_bytes());
     body.extend_from_slice(&0u16.to_le_bytes());
@@ -3435,5 +3468,65 @@ mod tests {
         assert_eq!(parsed[0].1, vec![(Ipv4Addr::new(203, 0, 113, 1), 4662)]);
         assert_eq!(parsed[1].0, [0xBB; 16]);
         assert_eq!(parsed[1].1, vec![(Ipv4Addr::new(198, 51, 100, 2), 4662)]);
+    }
+
+    #[test]
+    fn test_peer_hello_advertises_large_files_and_partial_source_selection() {
+        // 1. Both OP_HELLO and OP_HELLOANSWER include CT_EMULE_MISCOPTIONS2 (0xFE) with LargeFiles bit 4
+        let hello = build_peer_hello("rMuleTest", 4662, None);
+        let ans = build_peer_hello_answer("rMuleTest", 4662, None);
+        let expected_tag = [
+            0x03, 0x01, 0x00, 0xFE,
+            (CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT & 0xFF) as u8,
+            ((CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT >> 8) & 0xFF) as u8,
+            ((CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT >> 16) & 0xFF) as u8,
+            ((CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT >> 24) & 0xFF) as u8,
+        ];
+        assert!(hello.windows(expected_tag.len()).any(|w| w == expected_tag));
+        assert!(ans.windows(expected_tag.len()).any(|w| w == expected_tag));
+
+        // 2. Partial source only has chunk 1 (not chunk 0) of a 2-chunk file
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let file_size = crate::rmule::model::ED2K_CHUNK_SIZE + 500_000;
+        let snap = crate::rmule::storage::rmdf::RmdlSnapshot {
+            flags: 0,
+            status: crate::rmule::model::DownloadStatus::Downloading,
+            priority: crate::rmule::model::Priority::Normal,
+            category: 0,
+            file_size,
+            ed2k_md4: [0x11; 16],
+            created_at: 0,
+            updated_at: 0,
+            last_seen_complete: 0,
+            transferred_bytes: 0,
+            file_name: "two_chunks.bin".into(),
+            target_dir: tmp.path().display().to_string(),
+            file_type: "Any".into(),
+            part_file_alias: None,
+            aich_hash: None,
+            blake3_root: None,
+            ed2k_part_hashes: Vec::new(),
+            blake3_chunk_hashes: Vec::new(),
+            bitmap: crate::rmule::storage::bitmap::TransferBitmap::new(file_size),
+            cached_peers: Vec::new(),
+            raw_tags: Vec::new(),
+        };
+        let store = crate::rmule::storage::part_store::PartStore::open(tmp.path(), &snap)
+            .expect("open store");
+        let mut ctx = SharedDownloadContext {
+            store,
+            snap,
+            claimed_blocks: HashSet::new(),
+        };
+
+        let peer_parts = vec![false, true];
+        let claimed = ctx.claim_next_blocks_for_peer(3, Some(&peer_parts));
+        assert_eq!(claimed.len(), 3);
+        for &(_, s, _) in &claimed {
+            assert!(
+                s >= crate::rmule::model::ED2K_CHUNK_SIZE,
+                "must only claim blocks from chunk 1 that peer actually has (got offset {s})"
+            );
+        }
     }
 }
