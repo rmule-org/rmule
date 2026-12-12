@@ -61,18 +61,6 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>11.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
-  <key>CFBundleURLTypes</key>
-  <array>
-    <dict>
-      <key>CFBundleURLName</key>
-      <string>eD2K Link</string>
-      <key>CFBundleURLSchemes</key>
-      <array>
-        <string>ed2k</string>
-        <string>magnet</string>
-      </array>
-    </dict>
-  </array>
 </dict>
 </plist>
 EOF

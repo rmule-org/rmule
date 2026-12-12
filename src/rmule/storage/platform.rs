@@ -51,7 +51,7 @@ pub fn default_rmule_config_dir() -> PathBuf {
         {
             return PathBuf::from(xdg).join("rmule");
         }
-        home_dir().join(".rmule")
+        home_dir().join(".config").join("rmule")
     }
 }
 

@@ -12,7 +12,7 @@ Use `rmule-cli` to search and download files through the lightweight headless `r
 - If installed on `PATH`: `rmule-cli`
 
 ## Remote Daemon Option (Optional)
-Add `--remote <HOST:PORT> --password <SECRET>` before any command to control a remote `rmuled` instance:
+Add `--remote <HOST:PORT> --password <SECRET>` before any command to control a remote `rmuled` instance (use only on a trusted LAN or over SSH/VPN, as remote TCP RPC is plaintext):
 ```bash
 rmule-cli --remote 192.168.1.50:4712 --password <SECRET> status
 ```
@@ -24,9 +24,11 @@ rmule-cli --remote 192.168.1.50:4712 --password <SECRET> status
    rmule-cli status
    ```
 
-2. **Connect to eD2K / Kad2 (if disconnected and using `server` or `kad` scope)**:
+2. **Connect to eD2K / Kad2 & inspect servers**:
    ```bash
    rmule-cli connect
+   rmule-cli bootstrap-kad
+   rmule-cli servers
    ```
 
 3. **Search files** (`global` is recommended and works over UDP across all servers):
@@ -44,13 +46,27 @@ rmule-cli --remote 192.168.1.50:4712 --password <SECRET> status
    rmule-cli add "ed2k://|file|...|"
    ```
 
-5. **Monitor or manage transfers**:
+5. **Monitor, manage, import, or stop daemon**:
    ```bash
    rmule-cli transfers
    rmule-cli pause <ID>
    rmule-cli resume <ID>
    rmule-cli remove <ID>
+   rmule-cli import /path/to/aMule
+   rmule-cli stop
    ```
+
+## Interactive Console UI
+Launch the built-in interactive search & download console with `rmule-cli` or `rmule-cli console`:
+- `s <q>` / `sg <q>` — Global UDP search
+- `ss <q>` — Connected eD2K server search
+- `sk <q>` — Kademlia2 DHT search
+- `sl <q>` — Local shared library search
+- `d <#>` / `dl <#>` — Download search result by index
+- `t` / `ls` — List transfers (`w` to watch live progress)
+- `p <ID>` / `r <ID>` / `x <ID>` — Pause / Resume / Remove transfer
+- `c` — Toggle eD2K & Kad2 connection
+- `q` — Quit console UI (leaves `rmuled` running in background)
 
 ## MCP Server Alternative (`rmuled --mcp`)
 For MCP-enabled AI clients, register `rmuled --mcp` directly as a stdio MCP server:
@@ -58,7 +74,7 @@ For MCP-enabled AI clients, register `rmuled --mcp` directly as a stdio MCP serv
 {
   "mcpServers": {
     "rmule": {
-      "command": "/Volumes/socrates/project/rmule/target/release/rmuled",
+      "command": "/path/to/rmuled",
       "args": ["--mcp"]
     }
   }
