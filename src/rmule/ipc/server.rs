@@ -497,6 +497,7 @@ pub struct DaemonRuntime {
     pub search_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub download_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub found_sources: Arc<Mutex<HashMap<[u8; 16], Vec<(Ipv4Addr, u16)>>>>,
+    pub upload_ctrl: Arc<network::UploadController>,
 }
 
 pub struct DaemonServer {
@@ -519,6 +520,9 @@ impl DaemonServer {
                 search_cancels: Arc::new(Mutex::new(HashMap::new())),
                 download_cancels: Arc::new(Mutex::new(HashMap::new())),
                 found_sources: Arc::new(Mutex::new(HashMap::new())),
+                upload_ctrl: Arc::new(network::UploadController::new(
+                    network::DEFAULT_UPLOAD_SLOTS,
+                )),
             }),
         }
     }
@@ -1370,22 +1374,33 @@ fn spawn_inbound_p2p_listener(rt: Arc<DaemonRuntime>) {
                     let peer_label = peer_addr.to_string();
                     std::thread::spawn(move || {
                         let _guard = guard;
-                        let (nick, port, user_hash, max_upload_kbps, shared_files) = {
+                        let (
+                            nick,
+                            port,
+                            user_hash,
+                            max_upload_kbps,
+                            upload_queue_size,
+                            shared_files,
+                        ) = {
                             let st = rt_peer.state.lock().unwrap();
                             (
                                 st.config.nick.clone(),
                                 st.config.tcp_port,
                                 st.identity.as_ref().map(|i| i.user_hash),
                                 st.config.max_upload_kbps,
+                                st.config.upload_queue_size as usize,
                                 st.shared_files.clone(),
                             )
                         };
                         network::handle_inbound_peer(
                             stream,
+                            &peer_label,
                             &nick,
                             port,
                             user_hash,
                             max_upload_kbps,
+                            upload_queue_size,
+                            &rt_peer.upload_ctrl,
                             shared_files,
                             &rt_peer.shutdown,
                             |fname, bytes, speed| {
