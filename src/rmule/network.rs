@@ -959,7 +959,8 @@ pub fn parse_search_result_list(body: &[u8], origin: &str) -> Vec<SearchResult> 
     out
 }
 
-/// Parses UDP `OP_GLOBSEARCHRES` (0x99) payload (1 or more concatenated search entries).
+/// Parses UDP `OP_GLOBSEARCHRES` (0x99) payload (1 or more search entries;
+/// subsequent entries in the same datagram are preceded by the 2-byte `0xE3 0x99` header).
 pub fn parse_udp_search_result_packet(body: &[u8], origin: &str) -> Vec<SearchResult> {
     let mut pos = 0usize;
     let mut out = Vec::new();
@@ -972,6 +973,39 @@ pub fn parse_udp_search_result_packet(body: &[u8], origin: &str) -> Vec<SearchRe
             break;
         }
         pos = next_pos;
+        if pos + 2 <= body.len() && body[pos] == OP_EDONKEYHEADER && body[pos + 1] == OP_GLOBSEARCHRES {
+            pos += 2;
+        }
+    }
+    out
+}
+
+/// Parses UDP `OP_GLOBFOUNDSOURCES` (0x9B) payload containing 1 or more `[hash][count][peers]`
+/// blocks separated by the 2-byte `0xE3 0x9B` header.
+pub fn parse_udp_found_sources_packet(
+    body: &[u8],
+) -> Vec<([u8; 16], Vec<(Ipv4Addr, u16)>, Vec<u32>)> {
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos + 17 <= body.len() {
+        let count = body[pos + 16] as usize;
+        let rec_len = 17 + count * 6;
+        if pos + rec_len > body.len() {
+            if let Some(parsed) = parse_found_sources(&body[pos..]) {
+                out.push(parsed);
+            }
+            break;
+        }
+        if let Some(parsed) = parse_found_sources(&body[pos..pos + rec_len]) {
+            out.push(parsed);
+        }
+        pos += rec_len;
+        if pos + 2 <= body.len()
+            && body[pos] == OP_EDONKEYHEADER
+            && body[pos + 1] == OP_GLOBFOUNDSOURCES
+        {
+            pos += 2;
+        }
     }
     out
 }
@@ -1195,12 +1229,12 @@ pub fn query_udp_sources(
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
             Ok((n, _)) if n >= 19 && buf[0] == OP_EDONKEYHEADER && buf[1] == OP_GLOBFOUNDSOURCES => {
-                if let Some((h, found, _)) = parse_found_sources(&buf[2..n])
-                    && h == *file_hash
-                {
-                    for p in found {
-                        if seen.insert(p) {
-                            peers.push(p);
+                for (h, found, _) in parse_udp_found_sources_packet(&buf[2..n]) {
+                    if h == *file_hash {
+                        for p in found {
+                            if seen.insert(p) {
+                                peers.push(p);
+                            }
                         }
                     }
                 }
@@ -3357,5 +3391,49 @@ mod tests {
         assert!(!is_within_in_flight(100, 50, &in_flight));
         assert!(!is_within_in_flight(368_640, 378_880, &in_flight));
         assert!(!is_within_in_flight(180_000, 190_000, &in_flight));
+    }
+
+    #[test]
+    fn test_udp_globsearchres_and_globfoundsources_skip_e3_separators() {
+        // Build 2 real OP_GLOBSEARCHRES entries separated by 0xE3 0x99
+        let make_entry = |hash_byte: u8, name: &str, size: u32| -> Vec<u8> {
+            let mut b = vec![hash_byte; 16];
+            b.extend_from_slice(&0u32.to_le_bytes()); // client_id
+            b.extend_from_slice(&0u16.to_le_bytes()); // client_port
+            b.extend_from_slice(&2u32.to_le_bytes()); // tag_count = 2
+            // Tag 1: FT_FILENAME (0x01, string)
+            b.extend_from_slice(&[0x02, 0x01, 0x00, 0x01]);
+            b.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
+            // Tag 2: FT_FILESIZE (0x02, u32)
+            b.extend_from_slice(&[0x03, 0x01, 0x00, 0x02]);
+            b.extend_from_slice(&size.to_le_bytes());
+            b
+        };
+        let mut search_body = make_entry(0x11, "first.mkv", 1024);
+        search_body.extend_from_slice(&[0xE3, 0x99]);
+        search_body.extend_from_slice(&make_entry(0x22, "second.mkv", 2048));
+
+        let results = parse_udp_search_result_packet(&search_body, "UDP");
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].file_name, "first.mkv");
+        assert_eq!(results[1].file_name, "second.mkv");
+        assert_eq!(results[1].file_size, 2048);
+
+        // Build 2 real OP_GLOBFOUNDSOURCES blocks separated by 0xE3 0x9B
+        let mut src_body = vec![0xAA; 16];
+        src_body.push(1);
+        src_body.extend_from_slice(&[203, 0, 113, 1, 0x36, 0x12]);
+        src_body.extend_from_slice(&[0xE3, 0x9B]);
+        src_body.extend_from_slice(&[0xBB; 16]);
+        src_body.push(1);
+        src_body.extend_from_slice(&[198, 51, 100, 2, 0x36, 0x12]);
+
+        let parsed = parse_udp_found_sources_packet(&src_body);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, [0xAA; 16]);
+        assert_eq!(parsed[0].1, vec![(Ipv4Addr::new(203, 0, 113, 1), 4662)]);
+        assert_eq!(parsed[1].0, [0xBB; 16]);
+        assert_eq!(parsed[1].1, vec![(Ipv4Addr::new(198, 51, 100, 2), 4662)]);
     }
 }
