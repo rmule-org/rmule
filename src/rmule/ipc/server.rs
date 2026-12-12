@@ -1,7 +1,7 @@
 //! Headless `rmuled` core state & NDJSON IPC server.
 //! Runs with ZERO GPUI/Metal/AppKit dependency (~3-6 MB RSS in the background).
 
-use crate::rmule::amule::{self, ImportedAmuleData};
+use crate::rmule::emule::{self, ImportedEmuleData};
 use crate::rmule::config as rmule_config;
 use crate::rmule::defaults;
 use crate::rmule::ed2k;
@@ -225,7 +225,7 @@ impl DaemonState {
         }
     }
 
-    pub fn apply_imported(&mut self, data: ImportedAmuleData) -> (String, bool) {
+    pub fn apply_imported(&mut self, data: ImportedEmuleData) -> (String, bool) {
         if let Some(cfg) = data.config {
             self.config = cfg;
         }
@@ -335,10 +335,10 @@ impl DaemonState {
         let summary = data.report.summary_line();
         let is_err = !data.report.warnings.is_empty() && data.report.total_items() == 0;
         if data.report.warnings.is_empty() {
-            self.push_log(LogLevel::Success, "aMule Import", summary.clone());
+            self.push_log(LogLevel::Success, "aMule/eMule Import", summary.clone());
         } else {
             for w in &data.report.warnings {
-                self.push_log(LogLevel::Warning, "aMule Import", w.clone());
+                self.push_log(LogLevel::Warning, "aMule/eMule Import", w.clone());
             }
         }
         let msg = if data.report.warnings.is_empty() {
@@ -2104,7 +2104,7 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                                                 dl.active_peers.iter().map(|p| p.speed_bps).sum();
                                             dl.transferred = cur_snap.transferred_bytes;
                                             dl.completed_bytes = cur_snap.bitmap.completed_bytes();
-                                            dl.gaps = cur_snap.bitmap.to_amule_gaps();
+                                            dl.gaps = cur_snap.bitmap.to_emule_gaps();
                                             dl.bitmap = Some(cur_snap.bitmap.clone());
                                             last_ui_sync = Instant::now();
                                         }
@@ -2161,7 +2161,7 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                     {
                         dl.transferred = snap.transferred_bytes;
                         dl.completed_bytes = snap.bitmap.completed_bytes();
-                        dl.gaps = snap.bitmap.to_amule_gaps();
+                        dl.gaps = snap.bitmap.to_emule_gaps();
                         dl.bitmap = Some(snap.bitmap.clone());
                     }
                 }
@@ -2301,7 +2301,7 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                 if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id) {
                     dl.status = DownloadStatus::Waiting;
                     dl.completed_bytes = snap.bitmap.completed_bytes();
-                    dl.gaps = snap.bitmap.to_amule_gaps();
+                    dl.gaps = snap.bitmap.to_emule_gaps();
                     dl.bitmap = Some(snap.bitmap.clone());
                 }
                 st.push_log(
@@ -2383,9 +2383,9 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
             let p = PathBuf::from(&path);
             let next_id = state_lock.lock().unwrap().next_id;
             let data = if p.is_dir() {
-                amule::import_amule_directory(&p, next_id)
+                emule::import_emule_directory(&p, next_id)
             } else {
-                amule::import_single_file(&p, next_id)
+                emule::import_single_file(&p, next_id)
             };
             let mut st = state_lock.lock().unwrap();
             let (msg, is_err) = st.apply_imported(data);
@@ -2395,12 +2395,12 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                 snapshot: Box::new(st.snapshot()),
             }
         }
-        RpcRequest::GenerateDemoAmule => {
-            let sample_dir = std::env::temp_dir().join("rmule_demo_amule_profile");
-            match amule::generate_sample_amule_dir(&sample_dir) {
+        RpcRequest::GenerateDemoEmule => {
+            let sample_dir = std::env::temp_dir().join("rmule_demo_emule_profile");
+            match emule::generate_sample_emule_dir(&sample_dir) {
                 Ok(()) => {
                     let next_id = state_lock.lock().unwrap().next_id;
-                    let data = amule::import_amule_directory(&sample_dir, next_id);
+                    let data = emule::import_emule_directory(&sample_dir, next_id);
                     let mut st = state_lock.lock().unwrap();
                     let (msg, is_err) = st.apply_imported(data);
                     RpcResponse::State {
@@ -3003,7 +3003,7 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                 Ok(bytes) => {
                     let is_nodes = trimmed.to_ascii_lowercase().contains("nodes.dat");
                     if is_nodes {
-                        match amule::nodes_dat::parse_nodes_dat(&bytes) {
+                        match emule::nodes_dat::parse_nodes_dat(&bytes) {
                             Ok((ver, nodes)) => {
                                 let mut st = state_lock.lock().unwrap();
                                 let mut existing: HashSet<[u8; 16]> =
@@ -3030,7 +3030,7 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                             },
                         }
                     } else {
-                        match amule::server_met::parse_server_met(&bytes, 1) {
+                        match emule::server_met::parse_server_met(&bytes, 1) {
                             Ok(servers) => {
                                 let mut st = state_lock.lock().unwrap();
                                 let mut existing: HashSet<(Ipv4Addr, u16)> =
@@ -3154,7 +3154,7 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                 let st = state_lock.lock().unwrap();
                 return RpcResponse::State {
                     message: Some(
-                        "No eD2K servers configured yet. Add one in Networks or import from aMule."
+                        "No eD2K servers configured yet. Add one in Networks or import from aMule/eMule."
                             .to_string(),
                     ),
                     is_error: true,

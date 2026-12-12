@@ -60,8 +60,8 @@ pub fn default_downloads_root() -> PathBuf {
     home_dir().join("Downloads").join("rMule")
 }
 
-/// Returns candidate legacy aMule profile directories for the current OS.
-pub fn candidate_amule_dirs() -> Vec<PathBuf> {
+/// Returns candidate legacy aMule/eMule profile directories for the current OS.
+pub fn candidate_emule_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let home = home_dir();
 

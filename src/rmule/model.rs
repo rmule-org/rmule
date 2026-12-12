@@ -506,7 +506,7 @@ pub fn dedup_ip_filter_rules(rules: &mut Vec<IpFilterRule>) {
     rules.dedup_by(|a, b| a.start_ip == b.start_ip && a.end_ip == b.end_ip && a.level == b.level);
 }
 
-/// Peer credit record imported from aMule `clients.met`.
+/// Peer credit record imported from aMule/eMule `clients.met`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClientCredit {
     pub user_hash: [u8; 16],
@@ -538,7 +538,7 @@ impl ClientCredit {
     }
 }
 
-/// AICH hashset entry imported from aMule `known2_64.met`.
+/// AICH hashset entry imported from aMule/eMule `known2_64.met`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AichHashSetEntry {
     pub master_hash_sha1: [u8; 20],

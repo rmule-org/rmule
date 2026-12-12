@@ -86,11 +86,11 @@ fn test_rmule_conf_roundtrip() {
 }
 
 #[test]
-fn test_sample_amule_directory_full_roundtrip() {
+fn test_sample_emule_directory_full_roundtrip() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    generate_sample_amule_dir(tmp.path()).expect("generate sample aMule dir");
+    generate_sample_emule_dir(tmp.path()).expect("generate sample eMule dir");
 
-    let imported = import_amule_directory(tmp.path(), 100);
+    let imported = import_emule_directory(tmp.path(), 100);
     assert!(
         imported.report.warnings.is_empty(),
         "{:?}",
@@ -166,13 +166,13 @@ fn test_compact_tags_and_part_met_bak_fallback() {
     assert_eq!(parsed_tag.value.as_str(), Some("X"));
 
     let tmp = tempfile::tempdir().expect("tempdir");
-    generate_sample_amule_dir(tmp.path()).expect("generate sample");
+    generate_sample_emule_dir(tmp.path()).expect("generate sample");
     let primary = tmp.path().join("Temp/001.part.met");
     let backup = tmp.path().join("Temp/001.part.met.bak");
     std::fs::copy(&primary, &backup).expect("copy backup");
     std::fs::write(&primary, b"corrupted").expect("corrupt primary");
 
-    let imported = import_amule_directory(tmp.path(), 1);
+    let imported = import_emule_directory(tmp.path(), 1);
     assert_eq!(imported.downloads.len(), 3);
     assert!(
         imported
@@ -201,7 +201,7 @@ fn test_nodes_dat_v0_legacy_format() {
 }
 
 #[test]
-fn test_amule_spec_byte_vectors_known2_tags_and_identity() {
+fn test_emule_spec_byte_vectors_known2_tags_and_identity() {
     // 1. Real known2_64.met v2 format: [0x02][20B master][u32 count][count*20B] x 2 records
     let mut k2 = vec![0x02u8];
     k2.extend_from_slice(&[0x11u8; 20]);

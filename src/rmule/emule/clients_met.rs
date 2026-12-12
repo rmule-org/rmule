@@ -1,6 +1,6 @@
 //! Parser & writer for aMule / eMule `clients.met` (peer credit database).
 
-use crate::rmule::amule::tag::{
+use crate::rmule::emule::tag::{
     MetError, MetResult, read_bytes, read_hash16, read_u8, read_u16_le, read_u32_le,
 };
 use crate::rmule::model::ClientCredit;

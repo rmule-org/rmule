@@ -1,7 +1,7 @@
 //! Real Kademlia2 (Kad2) UDP bootstrap, iterative XOR-distance node lookup,
 //! and keyword search (`KADEMLIA2_BOOTSTRAP_REQ`, `KADEMLIA2_REQ`, `KADEMLIA2_SEARCH_KEY_REQ`).
 
-use crate::rmule::amule::nodes_dat;
+use crate::rmule::emule::nodes_dat;
 use crate::rmule::defaults::DEFAULT_NODES_DAT_URL;
 use crate::rmule::ed2k::md4_digest;
 use crate::rmule::model::{KadNode, SearchResult, infer_file_type};

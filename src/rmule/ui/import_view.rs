@@ -15,19 +15,19 @@ use std::path::PathBuf;
 impl RMuleApp {
     pub fn render_import_view(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().colors;
-        let detected_dirs = self.detected_amule_dirs.clone();
+        let detected_dirs = self.detected_emule_dirs.clone();
         let report = self.last_import_report.clone();
 
         let steps = [
             (
                 "1",
-                "定位原有 aMule 配置目录（只读安全）",
-                "macOS 默认位于 ~/Library/Application Support/aMule，Linux 默认位于 ~/.aMule，Windows 默认位于 %APPDATA%\\aMule。rMule 仅以只读方式解析其中的配置和任务元数据，不会修改或删除任何原始文件。",
+                "定位原有 aMule/eMule 配置目录（只读安全）",
+                "macOS 默认位于 ~/Library/Application Support/aMule，Linux 默认位于 ~/.aMule，Windows 上可选择 aMule 数据目录或 eMule 的 Config 目录。rMule 以只读方式导入。",
             ),
             (
                 "2",
                 "选择整目录导入或按需单文件导入",
-                "推荐点击「Import aMule Directory...」一次性导入整个目录；若只需迁移部分数据，点击「Import Individual File(s)...」单独选择 server.met、*.part.met、known.met、nodes.dat 或 emfriends.met（rMule 原生使用 rmule.toml，无需导入 amule.conf）。",
+                "推荐点击「Import aMule/eMule Directory...」一次性导入整个目录；若只需迁移部分数据，点击「Import Individual File(s)...」单独选择 server.met、*.part.met、known.met、nodes.dat 或 emfriends.met（rMule 使用 rmule.toml 保存设置）。",
             ),
             (
                 "3",
@@ -77,13 +77,13 @@ impl RMuleApp {
                                     .text_xl()
                                     .font_bold()
                                     .text_color(theme.foreground)
-                                    .child("Import from aMule (aMule 数据导入)"),
+                                    .child("Import from aMule/eMule"),
                             )
                             .child(
                                 div()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
-                                    .child("rMule 的独立 aMule 兼容导入模块（src/rmule/amule）：支持只读导入整套 aMule 目录或单个 .met / .dat / .conf 文件。"),
+                                    .child("支持只读导入 aMule/eMule 数据目录，或选择 .met、.dat 等兼容文件。"),
                             ),
                     ),
             )
@@ -106,7 +106,7 @@ impl RMuleApp {
                                     .text_sm()
                                     .font_bold()
                                     .text_color(theme.foreground)
-                                    .child("如何进行 aMule 导入（操作步骤）"),
+                                    .child("如何导入 aMule/eMule 数据"),
                             ),
                     )
                     .child(
@@ -175,7 +175,7 @@ impl RMuleApp {
                                 Button::new("btn-import-dir-dialog")
                                     .primary()
                                     .icon(Icon::new(IconName::FolderOpen))
-                                    .label("Import aMule Directory...")
+                                    .label("Import aMule/eMule Directory...")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.browse_import_directory(window, cx);
                                     })),
@@ -193,7 +193,7 @@ impl RMuleApp {
                                 Button::new("btn-generate-sample")
                                     .info()
                                     .icon(Icon::new(IconName::Star))
-                                    .label("Generate & Import Demo aMule Profile")
+                                    .label("Generate & Import Demo aMule/eMule Profile")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.generate_and_import_sample(window, cx);
                                     })),
@@ -232,7 +232,7 @@ impl RMuleApp {
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(theme.muted_foreground)
-                                        .child("AUTO-DETECTED LOCAL AMULE DIRECTORIES"),
+                                        .child("AUTO-DETECTED LOCAL AMULE/EMULE DIRECTORIES"),
                                 )
                                 .children(detected_dirs.into_iter().enumerate().map(|(idx, dir)| {
                                     let display = dir.display().to_string();
@@ -395,7 +395,7 @@ impl RMuleApp {
                             .text_xs()
                             .font_semibold()
                             .text_color(theme.muted_foreground)
-                            .child(div().w(px(150.0)).child("AMULE SOURCE FILE"))
+                            .child(div().w(px(150.0)).child("SOURCE FILE"))
                             .child(div().flex_1().child("IMPORTED CONTENT"))
                             .child(div().w(px(155.0)).child("RMULE TARGET"))
                             .child(div().w(px(120.0)).child("FORMAT")),

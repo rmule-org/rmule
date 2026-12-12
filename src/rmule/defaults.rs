@@ -10,7 +10,7 @@ const EMBEDDED_NODES_DAT: &[u8] = include_bytes!("../../assets/nodes.dat");
 
 /// Returns the built-in Kademlia2 bootstrap routing table parsed from the embedded `nodes.dat`.
 pub fn default_kad_nodes() -> Vec<KadNode> {
-    crate::rmule::amule::nodes_dat::parse_nodes_dat(EMBEDDED_NODES_DAT)
+    crate::rmule::emule::nodes_dat::parse_nodes_dat(EMBEDDED_NODES_DAT)
         .map(|(_, nodes)| nodes)
         .unwrap_or_default()
 }
@@ -24,7 +24,7 @@ pub fn default_server_urls() -> Vec<String> {
 }
 
 /// Returns a curated built-in list of well-known public eD2K servers so rMule
-/// works out of the box even before importing an aMule profile.
+/// works out of the box even before importing an aMule/eMule profile.
 pub fn default_servers(start_id: u64) -> Vec<ServerEntry> {
     let raw: &[(&str, &str, [u8; 4], u16, Option<&str>, Priority, bool)] = &[
         (

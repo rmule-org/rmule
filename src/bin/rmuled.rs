@@ -5,7 +5,7 @@
 //!   rmuled                         Start background daemon on OS-default local IPC endpoint
 //!   rmuled --endpoint <PATH>       Start daemon at custom IPC socket/endpoint path
 //!   rmuled --status                Query running rmuled status via local IPC
-//!   rmuled --import <PATH>         Import aMule directory or file into running rmuled
+//!   rmuled --import <PATH>         Import aMule/eMule directory or file into running rmuled
 //!   rmuled --add <ed2k://...>      Add ed2k:// link to running rmuled
 //!   rmuled --stop                  Flush all .rmdl snapshots and stop running rmuled
 
@@ -259,7 +259,7 @@ fn print_help() {
            --refresh-stats                 Refresh live UDP server user/file counts\n\
            --search <global|server|kad|local> <QUERY>  Run a search in a new tab\n\
            --download <IDX>                Download result #IDX from latest search tab\n\
-           --import <PATH>                 Import aMule directory or file into running rmuled\n\
+           --import <PATH>                 Import aMule/eMule directory or file into running rmuled\n\
            --add <ed2k://...>              Add ed2k:// link to running rmuled\n\
            --stop                          Flush .rmdl snapshots and stop running rmuled\n\
            -h, --help                      Show this help"

@@ -5,7 +5,7 @@ use super::rmdf::{
     CachedPeer, RmdfError, RmdlSnapshot, decode_rmdl, encode_rmdl, load_rmdl, load_rmdl_directory,
     save_rmdl_atomic,
 };
-use crate::rmule::amule;
+use crate::rmule::emule;
 use crate::rmule::ed2k;
 use crate::rmule::model::{DownloadStatus, ED2K_CHUNK_SIZE, GapRange, Priority};
 use std::io::Cursor;
@@ -27,7 +27,7 @@ fn test_bitmap_large_file_compact_footprint() {
 }
 
 #[test]
-fn test_bitmap_amule_gaps_lossless_roundtrip_non_aligned() {
+fn test_bitmap_emule_gaps_lossless_roundtrip_non_aligned() {
     let file_size = ED2K_CHUNK_SIZE * 2 + 500_000;
     // Arbitrary non-180KiB-aligned aMule gaps
     let orig_gaps = vec![
@@ -45,13 +45,13 @@ fn test_bitmap_amule_gaps_lossless_roundtrip_non_aligned() {
         },
     ];
 
-    let bm = TransferBitmap::from_amule_gaps(file_size, &orig_gaps);
+    let bm = TransferBitmap::from_emule_gaps(file_size, &orig_gaps);
     assert!(!bm.residual_spans.is_empty());
 
     let missing: u64 = orig_gaps.iter().map(|g| g.end - g.start).sum();
     assert_eq!(bm.completed_bytes(), file_size - missing);
 
-    let roundtrip_gaps = bm.to_amule_gaps();
+    let roundtrip_gaps = bm.to_emule_gaps();
     assert_eq!(roundtrip_gaps, orig_gaps);
 
     // Completing the remaining missing intervals should collapse all residual spans to 0!
@@ -238,13 +238,13 @@ fn test_part_store_write_verify_rescue_and_finalize() {
 }
 
 #[test]
-fn test_amule_part_met_migration_to_native_rmdl() {
+fn test_emule_part_met_migration_to_native_rmdl() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let amule_dir = tmp.path().join("amule_old");
+    let emule_dir = tmp.path().join("emule_old");
     let rmule_temp = tmp.path().join("rmule_temp");
 
-    amule::generate_sample_amule_dir(&amule_dir).expect("gen sample amule");
-    let imported = amule::import_amule_directory(&amule_dir, 1);
+    emule::generate_sample_emule_dir(&emule_dir).expect("gen sample emule");
+    let imported = emule::import_emule_directory(&emule_dir, 1);
     assert_eq!(imported.downloads.len(), 3);
 
     for dl in &imported.downloads {
@@ -266,7 +266,7 @@ fn test_amule_part_met_migration_to_native_rmdl() {
         assert_eq!(snap.file_name, orig.file_name);
         assert_eq!(snap.file_size, orig.file_size);
         assert_eq!(snap.bitmap.completed_bytes(), orig.completed_bytes);
-        assert_eq!(snap.bitmap.to_amule_gaps(), orig.gaps);
+        assert_eq!(snap.bitmap.to_emule_gaps(), orig.gaps);
     }
 }
 

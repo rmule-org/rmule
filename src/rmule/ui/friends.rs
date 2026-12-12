@@ -67,7 +67,7 @@ impl RMuleApp {
                                         .p_4()
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
-                                        .child("No friends yet. Import emfriends.met via Import (aMule)."),
+                                        .child("No friends yet. Import emfriends.met via Import (aMule/eMule)."),
                                 )
                             })
                             .children(friends.into_iter().map(|fr| {

@@ -1,4 +1,4 @@
-pub mod amule;
+pub mod emule;
 pub mod config;
 pub mod defaults;
 pub mod ed2k;

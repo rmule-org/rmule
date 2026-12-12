@@ -122,7 +122,7 @@ impl RMuleApp {
                                         .p_8()
                                         .text_sm()
                                         .text_color(theme.muted_foreground)
-                                        .child("No shared files in rMule yet. Click 'Add & Hash Local File' to compute an eD2K MD4 hash, or import known.met via Import (aMule)."),
+                                        .child("No shared files in rMule yet. Click 'Add & Hash Local File' to compute an eD2K MD4 hash, or import known.met via Import (aMule/eMule)."),
                                 )
                             })
                             .children(files.into_iter().map(|sf| {
