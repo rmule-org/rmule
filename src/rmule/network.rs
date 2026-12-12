@@ -2294,6 +2294,235 @@ pub fn parse_and_validate_request_parts(
     Some((hash, ranges))
 }
 
+/// eMule / aMule TCP protocol obfuscation magic constants (`EncryptedStreamSocket.h`).
+pub const OBFUSCATION_MAGIC_SYNC: u32 = 0x835E_6FC4;
+const OBFUSCATION_MAGIC_REQUESTER: u8 = 34;
+const OBFUSCATION_MAGIC_SERVER: u8 = 205;
+const OBFUSCATION_METHOD_RC4: u8 = 0x01;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ObfuscationPolicy {
+    pub supported: bool,
+    pub requested: bool,
+    pub required: bool,
+}
+
+impl Default for ObfuscationPolicy {
+    fn default() -> Self {
+        Self {
+            supported: true,
+            requested: true,
+            required: false,
+        }
+    }
+}
+
+/// Pure-Rust RC4 stream cipher (matching eMule's `RC4CreateKey` / `RC4Crypt`).
+#[derive(Clone)]
+pub struct Rc4State {
+    s: [u8; 256],
+    i: u8,
+    j: u8,
+}
+
+impl Rc4State {
+    pub fn new(key: &[u8]) -> Self {
+        let mut s = [0u8; 256];
+        for (idx, slot) in s.iter_mut().enumerate() {
+            *slot = idx as u8;
+        }
+        if !key.is_empty() {
+            let mut j = 0u8;
+            for i in 0..256 {
+                j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+                s.swap(i, j as usize);
+            }
+        }
+        Self { s, i: 0, j: 0 }
+    }
+
+    pub fn discard(&mut self, count: usize) {
+        for _ in 0..count {
+            self.next_byte();
+        }
+    }
+
+    #[inline]
+    fn next_byte(&mut self) -> u8 {
+        self.i = self.i.wrapping_add(1);
+        self.j = self.j.wrapping_add(self.s[self.i as usize]);
+        self.s.swap(self.i as usize, self.j as usize);
+        let idx = self.s[self.i as usize].wrapping_add(self.s[self.j as usize]);
+        self.s[idx as usize]
+    }
+
+    pub fn apply(&mut self, buf: &mut [u8]) {
+        for b in buf.iter_mut() {
+            *b ^= self.next_byte();
+        }
+    }
+}
+
+/// Pure-Rust RFC 1321 MD5 digest (used by eMule protocol obfuscation key derivation).
+pub fn md5_digest(input: &[u8]) -> [u8; 16] {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let mut a0: u32 = 0x6745_2301;
+    let mut b0: u32 = 0xefcd_ab89;
+    let mut c0: u32 = 0x98ba_dcfe;
+    let mut d0: u32 = 0x1032_5476;
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in m.iter_mut().enumerate() {
+            let off = i * 4;
+            *w = u32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a
+                .wrapping_add(f)
+                .wrapping_add(K[i])
+                .wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&a0.to_le_bytes());
+    out[4..8].copy_from_slice(&b0.to_le_bytes());
+    out[8..12].copy_from_slice(&c0.to_le_bytes());
+    out[12..16].copy_from_slice(&d0.to_le_bytes());
+    out
+}
+
+/// Derives eMule RC4 `(send_rc4, recv_rc4)` keystreams (with standard 1024-byte drop)
+/// from a target user/server hash and random 32-bit key part.
+pub fn derive_obfuscation_keys(
+    target_hash: &[u8; 16],
+    random_key_part: u32,
+    is_requester: bool,
+) -> (Rc4State, Rc4State) {
+    let mut req_buf = [0u8; 21];
+    req_buf[0..16].copy_from_slice(target_hash);
+    req_buf[16] = OBFUSCATION_MAGIC_REQUESTER;
+    req_buf[17..21].copy_from_slice(&random_key_part.to_le_bytes());
+
+    let mut srv_buf = [0u8; 21];
+    srv_buf[0..16].copy_from_slice(target_hash);
+    srv_buf[16] = OBFUSCATION_MAGIC_SERVER;
+    srv_buf[17..21].copy_from_slice(&random_key_part.to_le_bytes());
+
+    let mut req_rc4 = Rc4State::new(&md5_digest(&req_buf));
+    req_rc4.discard(1024);
+    let mut srv_rc4 = Rc4State::new(&md5_digest(&srv_buf));
+    srv_rc4.discard(1024);
+
+    if is_requester {
+        (req_rc4, srv_rc4)
+    } else {
+        (srv_rc4, req_rc4)
+    }
+}
+
+/// Builds an eMule UserHash-keyed obfuscated TCP handshake init packet.
+pub fn build_obfuscated_handshake_init(
+    target_hash: &[u8; 16],
+    random_key_part: u32,
+    pad_len: u8,
+) -> (Vec<u8>, Rc4State, Rc4State) {
+    let (mut send_rc4, recv_rc4) = derive_obfuscation_keys(target_hash, random_key_part, true);
+    let mut first_byte = (random_key_part & 0xFF) as u8;
+    if matches!(first_byte, OP_EDONKEYHEADER | OP_EMULEPROT | 0xD4) {
+        first_byte ^= 0x55;
+    }
+    let mut enc = Vec::with_capacity(6 + pad_len as usize);
+    enc.extend_from_slice(&OBFUSCATION_MAGIC_SYNC.to_le_bytes());
+    enc.push(OBFUSCATION_METHOD_RC4);
+    enc.push(pad_len);
+    enc.resize(6 + pad_len as usize, 0);
+    send_rc4.apply(&mut enc);
+
+    let mut wire = Vec::with_capacity(5 + enc.len());
+    wire.push(first_byte);
+    wire.extend_from_slice(&random_key_part.to_le_bytes());
+    wire.extend_from_slice(&enc);
+    (wire, send_rc4, recv_rc4)
+}
+
+/// Attempts to accept an incoming UserHash-keyed obfuscated eMule TCP handshake.
+/// On success returns `(consumed_bytes, send_rc4, recv_rc4, encrypted_sync_reply)`.
+pub fn try_accept_obfuscated_handshake(
+    buf: &[u8],
+    my_user_hash: &[u8; 16],
+) -> Option<(usize, Rc4State, Rc4State, Vec<u8>)> {
+    if buf.len() < 11 {
+        return None;
+    }
+    if matches!(buf[0], OP_EDONKEYHEADER | OP_EMULEPROT | 0xD4) {
+        return None;
+    }
+    let random_key_part = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+    let (mut send_rc4, mut recv_rc4) = derive_obfuscation_keys(my_user_hash, random_key_part, false);
+    let mut hdr = [0u8; 6];
+    hdr.copy_from_slice(&buf[5..11]);
+    recv_rc4.apply(&mut hdr);
+    let magic = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    if magic != OBFUSCATION_MAGIC_SYNC {
+        return None;
+    }
+    let _supported_methods = hdr[4];
+    let pad_len = hdr[5] as usize;
+    if buf.len() < 11 + pad_len {
+        return None;
+    }
+    let mut pad_discard = buf[11..11 + pad_len].to_vec();
+    recv_rc4.apply(&mut pad_discard);
+
+    let mut reply = Vec::with_capacity(6);
+    reply.extend_from_slice(&OBFUSCATION_MAGIC_SYNC.to_le_bytes());
+    reply.push(OBFUSCATION_METHOD_RC4);
+    reply.push(0u8); // 0 padding bytes
+    send_rc4.apply(&mut reply);
+
+    Some((11 + pad_len, send_rc4, recv_rc4, reply))
+}
+
 /// Handles a single inbound eD2K peer TCP connection (for HighID port reachability + real file uploads).
 #[allow(clippy::too_many_arguments)]
 pub fn handle_inbound_peer<F>(
@@ -2305,6 +2534,7 @@ pub fn handle_inbound_peer<F>(
     max_upload_kbps: u32,
     upload_queue_size: usize,
     upload_ctrl: &UploadController,
+    obfuscation: ObfuscationPolicy,
     shared_files: Vec<SharedFile>,
     shutdown: &AtomicBool,
     mut on_upload: F,
@@ -2334,13 +2564,59 @@ pub fn handle_inbound_peer<F>(
     let mut uploaded_total = 0u64;
     let started = Instant::now();
     let mut last_activity = Instant::now();
+    let mut handshake_decided = false;
+    let mut send_rc4: Option<Rc4State> = None;
+    let mut recv_rc4: Option<Rc4State> = None;
+
+    let write_frame = |s: &mut TcpStream, rc4: &mut Option<Rc4State>, mut bytes: Vec<u8>| -> io::Result<()> {
+        if let Some(cipher) = rc4.as_mut() {
+            cipher.apply(&mut bytes);
+        }
+        s.write_all(&bytes)
+    };
 
     while !shutdown.load(Ordering::Acquire) && last_activity.elapsed() < Duration::from_secs(12) {
         match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => {
                 last_activity = Instant::now();
-                pending.extend_from_slice(&tmp[..n]);
+                let mut chunk_in = tmp[..n].to_vec();
+                if let Some(cipher) = recv_rc4.as_mut() {
+                    cipher.apply(&mut chunk_in);
+                }
+                pending.extend_from_slice(&chunk_in);
+
+                if !handshake_decided && !pending.is_empty() {
+                    let is_plain = matches!(pending[0], OP_EDONKEYHEADER | OP_EMULEPROT | 0xD4);
+                    if is_plain {
+                        if obfuscation.required {
+                            return;
+                        }
+                        handshake_decided = true;
+                    } else if obfuscation.supported {
+                        let Some(my_hash) = user_hash else {
+                            return;
+                        };
+                        if pending.len() < 11 {
+                            continue;
+                        }
+                        if let Some((consumed, s_rc4, mut r_rc4, reply)) =
+                            try_accept_obfuscated_handshake(&pending, &my_hash)
+                        {
+                            let _ = stream.write_all(&reply);
+                            pending.drain(0..consumed);
+                            r_rc4.apply(&mut pending);
+                            send_rc4 = Some(s_rc4);
+                            recv_rc4 = Some(r_rc4);
+                            handshake_decided = true;
+                        } else {
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
+                }
+
                 let mut pos = 0usize;
                 while pos + 5 <= pending.len() {
                     let proto = pending[pos];
@@ -2367,11 +2643,11 @@ pub fn handle_inbound_peer<F>(
                     if proto == OP_EDONKEYHEADER {
                         match op {
                             OP_HELLO => {
-                                let _ = stream.write_all(&build_peer_hello_answer(
-                                    nick,
-                                    client_port,
-                                    user_hash,
-                                ));
+                                let _ = write_frame(
+                                    &mut stream,
+                                    &mut send_rc4,
+                                    build_peer_hello_answer(nick, client_port, user_hash),
+                                );
                             }
                             OP_REQUESTFILENAME | OP_SETREQFILEID if body.len() >= 16 => {
                                 let mut h = [0u8; 16];
@@ -2384,21 +2660,25 @@ pub fn handle_inbound_peer<F>(
                                         ans.extend_from_slice(&sf.file_hash);
                                         ans.extend_from_slice(&(nb.len() as u16).to_le_bytes());
                                         ans.extend_from_slice(nb);
-                                        let _ = stream.write_all(&frame_packet(
-                                            OP_EDONKEYHEADER,
-                                            OP_REQFILENAMEANSWER,
-                                            &ans,
-                                        ));
+                                        let _ = write_frame(
+                                            &mut stream,
+                                            &mut send_rc4,
+                                            frame_packet(
+                                                OP_EDONKEYHEADER,
+                                                OP_REQFILENAMEANSWER,
+                                                &ans,
+                                            ),
+                                        );
                                     }
                                     // OP_FILESTATUS (0x50): hash + part_count = 0 (complete file)
                                     let mut fs_body = Vec::with_capacity(18);
                                     fs_body.extend_from_slice(&sf.file_hash);
                                     fs_body.extend_from_slice(&0u16.to_le_bytes());
-                                    let _ = stream.write_all(&frame_packet(
-                                        OP_EDONKEYHEADER,
-                                        OP_FILESTATUS,
-                                        &fs_body,
-                                    ));
+                                    let _ = write_frame(
+                                        &mut stream,
+                                        &mut send_rc4,
+                                        frame_packet(OP_EDONKEYHEADER, OP_FILESTATUS, &fs_body),
+                                    );
                                 }
                             }
                             OP_STARTUPLOADREQ if body.len() >= 16 => {
@@ -2408,20 +2688,28 @@ pub fn handle_inbound_peer<F>(
                                     requested_file = Some(sf.clone());
                                     match upload_ctrl.request_slot(peer_key, upload_queue_size) {
                                         UploadSlotDecision::Granted => {
-                                            let _ = stream.write_all(&frame_packet(
-                                                OP_EDONKEYHEADER,
-                                                OP_ACCEPTUPLOADREQ,
-                                                &[],
-                                            ));
+                                            let _ = write_frame(
+                                                &mut stream,
+                                                &mut send_rc4,
+                                                frame_packet(
+                                                    OP_EDONKEYHEADER,
+                                                    OP_ACCEPTUPLOADREQ,
+                                                    &[],
+                                                ),
+                                            );
                                         }
                                         UploadSlotDecision::Queued(rank) => {
                                             let mut qr = [0u8; 12];
                                             qr[0..2].copy_from_slice(&rank.to_le_bytes());
-                                            let _ = stream.write_all(&frame_packet(
-                                                OP_EDONKEYHEADER,
-                                                OP_QUEUERANKING,
-                                                &qr,
-                                            ));
+                                            let _ = write_frame(
+                                                &mut stream,
+                                                &mut send_rc4,
+                                                frame_packet(
+                                                    OP_EDONKEYHEADER,
+                                                    OP_QUEUERANKING,
+                                                    &qr,
+                                                ),
+                                            );
                                         }
                                         UploadSlotDecision::QueueFull => {}
                                     }
@@ -2465,13 +2753,16 @@ pub fn handle_inbound_peer<F>(
                                                 &((cur + chunk_len as u64) as u32).to_le_bytes(),
                                             );
                                             pkt_body.extend_from_slice(&chunk);
-                                            if stream
-                                                .write_all(&frame_packet(
+                                            if write_frame(
+                                                &mut stream,
+                                                &mut send_rc4,
+                                                frame_packet(
                                                     OP_EDONKEYHEADER,
                                                     OP_SENDINGPART,
                                                     &pkt_body,
-                                                ))
-                                                .is_err()
+                                                ),
+                                            )
+                                            .is_err()
                                             {
                                                 return;
                                             }
@@ -2908,5 +3199,60 @@ mod tests {
             }
             other => panic!("expected FoundSources, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_md5_and_rc4_standard_vectors_and_obfuscation_handshake() {
+        // RFC 1321 MD5 test vectors
+        assert_eq!(
+            md5_digest(b""),
+            [
+                0xd4, 0x1d, 0x8c, 0xd9, 0x8f, 0x00, 0xb2, 0x04, 0xe9, 0x80, 0x09, 0x98, 0xec, 0xf8,
+                0x42, 0x7e
+            ]
+        );
+        assert_eq!(
+            md5_digest(b"abc"),
+            [
+                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1,
+                0x7f, 0x72
+            ]
+        );
+
+        // Standard RC4 test vector: Key = "Key", Plaintext = "Plaintext"
+        let mut rc4 = Rc4State::new(b"Key");
+        let mut data = b"Plaintext".to_vec();
+        rc4.apply(&mut data);
+        assert_eq!(data, vec![0xBB, 0xF3, 0x16, 0xE8, 0xD9, 0x40, 0xAF, 0x0A, 0xD3]);
+
+        // eMule UserHash-keyed obfuscation handshake requester <-> responder
+        let target_hash = [0x42u8; 16];
+        let (wire, mut req_send, mut req_recv) =
+            build_obfuscated_handshake_init(&target_hash, 0x1234_5678, 4);
+        assert!(!matches!(wire[0], OP_EDONKEYHEADER | OP_EMULEPROT | 0xD4));
+
+        // Wrong user hash must fail sync magic check
+        assert!(try_accept_obfuscated_handshake(&wire, &[0x99u8; 16]).is_none());
+
+        // Matching user hash accepts and produces valid encrypted MAGICVALUE_SYNC reply
+        let (consumed, mut srv_send, mut srv_recv, mut reply) =
+            try_accept_obfuscated_handshake(&wire, &target_hash).expect("valid handshake");
+        assert_eq!(consumed, wire.len());
+        req_recv.apply(&mut reply);
+        let sync = u32::from_le_bytes([reply[0], reply[1], reply[2], reply[3]]);
+        assert_eq!(sync, OBFUSCATION_MAGIC_SYNC);
+        assert_eq!(reply[4], OBFUSCATION_METHOD_RC4);
+
+        // Subsequent bidirectional encrypted frames match cleanly
+        let mut msg = b"OP_HELLO_PAYLOAD".to_vec();
+        req_send.apply(&mut msg);
+        assert_ne!(&msg, b"OP_HELLO_PAYLOAD");
+        srv_recv.apply(&mut msg);
+        assert_eq!(&msg, b"OP_HELLO_PAYLOAD");
+
+        let mut ans = b"OP_HELLOANSWER".to_vec();
+        srv_send.apply(&mut ans);
+        req_recv.apply(&mut ans);
+        assert_eq!(&ans, b"OP_HELLOANSWER");
     }
 }
