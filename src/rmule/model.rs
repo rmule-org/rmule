@@ -322,11 +322,7 @@ impl DownloadItem {
             .iter()
             .filter_map(|g| {
                 let s = g.start.min(self.file_size);
-                let e = if g.end >= self.file_size {
-                    self.file_size
-                } else {
-                    g.end.saturating_add(1).min(self.file_size)
-                };
+                let e = g.end.min(self.file_size);
                 if e > s { Some((s, e)) } else { None }
             })
             .collect();

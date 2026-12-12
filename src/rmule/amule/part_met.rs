@@ -17,9 +17,9 @@ pub const FT_TRANSFERRED: u8 = 0x08;
 pub const FT_GAPSTART: u8 = 0x09;
 pub const FT_GAPEND: u8 = 0x0A;
 pub const FT_PARTFILENAME: u8 = 0x12;
-pub const FT_DLPRIORITY: u8 = 0x13;
+pub const FT_DLPRIORITY: u8 = 0x18;
 pub const FT_STATUS: u8 = 0x14;
-pub const FT_LASTSEENCOMPLETE: u8 = 0x16;
+pub const FT_LASTSEENCOMPLETE: u8 = 0x05;
 pub const FT_TRANSFERRED_HI: u8 = 0x3B;
 pub const FT_CATEGORY: u8 = 0x53;
 

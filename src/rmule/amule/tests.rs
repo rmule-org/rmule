@@ -199,3 +199,39 @@ fn test_nodes_dat_v0_legacy_format() {
     assert_eq!(nodes[0].udp_port, 4672);
     assert_eq!(nodes[0].tcp_port, 4662);
 }
+
+#[test]
+fn test_amule_spec_byte_vectors_known2_tags_and_identity() {
+    // 1. Real known2_64.met v2 format: [0x02][20B master][u32 count][count*20B] x 2 records
+    let mut k2 = vec![0x02u8];
+    k2.extend_from_slice(&[0x11u8; 20]);
+    k2.extend_from_slice(&1u32.to_le_bytes()); // u32 count = 1
+    k2.extend_from_slice(&[0xAAu8; 20]);
+    k2.extend_from_slice(&[0x22u8; 20]);
+    k2.extend_from_slice(&0u32.to_le_bytes()); // u32 count = 0
+    let entries = known2_met::parse_known2_met(&k2).expect("parse known2_64.met v2");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].master_hash_sha1, [0x11u8; 20]);
+    assert_eq!(entries[0].part_hash_count, 1);
+    assert_eq!(entries[1].master_hash_sha1, [0x22u8; 20]);
+    assert_eq!(entries[1].part_hash_count, 0);
+
+    // 2. Real eMule/aMule tag IDs: FT_DLPRIORITY = 0x18, FT_LASTSEENCOMPLETE = 0x05, FT_ULPRIORITY = 0x19
+    assert_eq!(part_met::FT_DLPRIORITY, 0x18);
+    assert_eq!(part_met::FT_LASTSEENCOMPLETE, 0x05);
+    assert_eq!(known_met::FT_ULPRIORITY, 0x19);
+
+    // 3. Real preferences.dat version byte = 0x14; cryptkey.dat alone must NOT synthesize zero user_hash
+    let mut prefs = vec![0x14u8];
+    prefs.extend_from_slice(&[0x5Au8; 16]);
+    let ident = identity::parse_identity(Some(&prefs), Some(&[0x30u8; 64]))
+        .expect("parse identity")
+        .expect("Some identity");
+    assert_eq!(ident.user_hash, [0x5Au8; 16]);
+    assert!(ident.has_rsa_private_key);
+    assert!(
+        identity::parse_identity(None, Some(&[0x30u8; 64]))
+            .expect("cryptkey only")
+            .is_none()
+    );
+}
