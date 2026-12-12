@@ -21,6 +21,8 @@ pub enum DownloadAction {
 pub struct DaemonSnapshot {
     pub pid: u32,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub state_rev: u64,
     pub config: RMuleConfig,
     pub identity: Option<ClientIdentity>,
     pub categories: Vec<DownloadCategory>,
@@ -63,6 +65,7 @@ pub struct RpcEnvelope {
 pub enum RpcRequest {
     Ping,
     GetState,
+    GetStateIfChanged { since_rev: u64 },
     ImportPath { path: String },
     GenerateDemoAmule,
     AddEd2kLinks { text: String },
@@ -122,6 +125,9 @@ pub enum RpcResponse {
         message: Option<String>,
         is_error: bool,
         snapshot: Box<DaemonSnapshot>,
+    },
+    Unchanged {
+        state_rev: u64,
     },
     Ack {
         message: String,

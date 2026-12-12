@@ -81,6 +81,7 @@ pub struct DaemonState {
     pub temp_free_bytes: Option<u64>,
     pub last_import_report: Option<ImportReport>,
     pub next_id: u64,
+    pub state_rev: u64,
 }
 
 impl DaemonState {
@@ -120,6 +121,7 @@ impl DaemonState {
             temp_free_bytes: None,
             last_import_report: None,
             next_id,
+            state_rev: 1,
         };
 
         state.push_log(
@@ -183,12 +185,18 @@ impl DaemonState {
         if self.logs.len() > 500 {
             self.logs.drain(0..100);
         }
+        self.touch();
+    }
+
+    pub fn touch(&mut self) {
+        self.state_rev = self.state_rev.wrapping_add(1).max(1);
     }
 
     pub fn snapshot(&self) -> DaemonSnapshot {
         DaemonSnapshot {
             pid: std::process::id(),
             uptime_secs: self.started_at.elapsed().as_secs(),
+            state_rev: self.state_rev,
             config: self.config.clone(),
             identity: self.identity.clone(),
             categories: self.categories.clone(),
@@ -2197,6 +2205,15 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
 }
 
 fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
+    let is_read_only = matches!(
+        req,
+        RpcRequest::Ping | RpcRequest::GetState | RpcRequest::GetStateIfChanged { .. }
+    );
+    if !is_read_only
+        && let Ok(mut st) = rt.state.lock()
+    {
+        st.touch();
+    }
     let state_lock = &rt.state;
     let shutdown = &rt.shutdown;
     match req {
@@ -2217,6 +2234,19 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                 message: None,
                 is_error: false,
                 snapshot: Box::new(snap),
+            }
+        }
+        RpcRequest::GetStateIfChanged { since_rev } => {
+            let st = state_lock.lock().unwrap();
+            if since_rev != 0 && st.state_rev == since_rev {
+                return RpcResponse::Unchanged {
+                    state_rev: st.state_rev,
+                };
+            }
+            RpcResponse::State {
+                message: None,
+                is_error: false,
+                snapshot: Box::new(st.snapshot()),
             }
         }
         RpcRequest::ImportPath { path } => {

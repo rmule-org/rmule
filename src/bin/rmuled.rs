@@ -206,6 +206,7 @@ fn main() {
                 }
             }
             Ok(RpcResponse::Ack { message }) => println!("{message}"),
+            Ok(RpcResponse::Unchanged { state_rev }) => println!("Unchanged (rev {state_rev})"),
             Ok(RpcResponse::Pong {
                 pid,
                 uptime_secs,
