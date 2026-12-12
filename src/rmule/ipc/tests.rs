@@ -366,3 +366,19 @@ fn test_daemon_auto_resumes_active_rmdl_downloads_on_startup() {
     let _ = client.call(RpcRequest::Shutdown);
     let _ = handle.join();
 }
+
+#[test]
+fn test_source_reask_backoff_and_20_minute_cap() {
+    use crate::rmule::ipc::server::compute_source_reask_delay;
+
+    assert_eq!(compute_source_reask_delay(true, 0), Duration::from_secs(3));
+    assert_eq!(compute_source_reask_delay(true, 10), Duration::from_secs(3));
+    assert_eq!(compute_source_reask_delay(false, 1), Duration::from_secs(30));
+    assert_eq!(compute_source_reask_delay(false, 2), Duration::from_secs(60));
+    assert_eq!(compute_source_reask_delay(false, 3), Duration::from_secs(120));
+    assert_eq!(compute_source_reask_delay(false, 4), Duration::from_secs(240));
+    assert_eq!(compute_source_reask_delay(false, 5), Duration::from_secs(480));
+    assert_eq!(compute_source_reask_delay(false, 6), Duration::from_secs(960));
+    assert_eq!(compute_source_reask_delay(false, 7), Duration::from_secs(1200));
+    assert_eq!(compute_source_reask_delay(false, 99), Duration::from_secs(1200));
+}

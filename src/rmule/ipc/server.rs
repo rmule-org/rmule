@@ -1150,6 +1150,30 @@ fn spawn_inbound_p2p_listener(rt: Arc<DaemonRuntime>) {
     });
 }
 
+/// Computes the delay before re-asking servers for download sources.
+/// Uses a short 3s pause after productive rounds and exponential backoff
+/// (30s -> 60s -> ... -> 20 min cap, matching aMule's ~20-minute re-ask cycle)
+/// when no bytes were transferred.
+pub(crate) fn compute_source_reask_delay(made_progress: bool, no_progress_streak: u32) -> Duration {
+    if made_progress {
+        return Duration::from_secs(3);
+    }
+    let exp = no_progress_streak.saturating_sub(1).min(6);
+    Duration::from_secs((30u64 << exp).min(1200))
+}
+
+fn sleep_interruptible(dur: Duration, cancel: &AtomicBool, shutdown: &AtomicBool) -> bool {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(rem.min(Duration::from_millis(100)));
+    }
+    !cancel.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire)
+}
+
 fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
     let cancel = Arc::new(AtomicBool::new(false));
     if let Ok(mut map) = rt.download_cancels.lock() {
@@ -1224,277 +1248,328 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
         };
         let _ = store.flush_durable(&mut snap);
 
-        // 1. Discover HighID peer sources (connected TCP server OP_GETSOURCES + UDP OP_GLOBGETSOURCES)
-        let _ = ensure_server_connected_for_work(&rt);
-        if let Ok(mut tx_guard) = rt.server_tx.lock()
-            && let Some(ref mut tx) = *tx_guard
-        {
-            let pkt = network::build_get_sources_packet(&file_hash, file_size);
-            let _ = tx.write_all(&pkt);
-        }
-
-        let udp_peers = network::query_udp_sources(&servers, &file_hash, file_size);
-        let mut peers: Vec<(Ipv4Addr, u16, &'static str)> = Vec::new();
-        let mut seen: HashSet<(Ipv4Addr, u16)> = HashSet::new();
-        for p in udp_peers {
-            if seen.insert(p) {
-                peers.push((p.0, p.1, "UDP Global"));
-            }
-        }
-
-        // Wait briefly for TCP OP_FOUNDSOURCES reply to merge in
-        let wait_until = Instant::now() + Duration::from_millis(1200);
-        while Instant::now() < wait_until && !cancel.load(Ordering::Acquire) {
-            let tcp_count = rt
-                .found_sources
-                .lock()
-                .ok()
-                .and_then(|m| m.get(&file_hash).map(|v| v.len()))
-                .unwrap_or(0);
-            if tcp_count > 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-
-        if let Ok(map) = rt.found_sources.lock()
-            && let Some(tcp_peers) = map.get(&file_hash)
-        {
-            for &p in tcp_peers {
-                if seen.insert(p) {
-                    peers.push((p.0, p.1, "eD2K Server"));
-                }
-            }
-        }
-
-        if let Ok(mut st) = rt.state.lock() {
-            if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id) {
-                dl.sources_total = dl.sources_total.max(peers.len() as u32);
-                dl.status = if peers.is_empty() {
-                    DownloadStatus::Waiting
-                } else {
-                    DownloadStatus::Downloading
-                };
-            }
-            st.push_log(
-                LogLevel::Info,
-                "Download",
-                format!(
-                    "Found {} HighID peer source(s) for {} ({}).",
-                    peers.len(),
-                    file_name,
-                    format_bytes(file_size)
-                ),
-            );
-        }
-
-        // 2. Concurrent multi-peer download (up to 4 simultaneous HighID peers sharing block claims)
         let shared = Arc::new(Mutex::new(network::SharedDownloadContext {
             store,
             snap,
             claimed_blocks: HashSet::new(),
         }));
 
-        for round in 0..2 {
-            let already_done = shared
+        let mut no_progress_streak = 0u32;
+        let mut first_cycle = true;
+
+        // Ongoing source discovery + multi-peer download loop with aMule-style periodic re-ask
+        loop {
+            let before_bytes = shared
                 .lock()
-                .map(|c| c.snap.bitmap.completed_bytes() >= file_size)
-                .unwrap_or(true);
+                .map(|c| c.snap.bitmap.completed_bytes())
+                .unwrap_or(file_size);
             if cancel.load(Ordering::Acquire)
                 || rt.shutdown.load(Ordering::Acquire)
-                || already_done
-                || peers.is_empty()
+                || before_bytes >= file_size
             {
                 break;
             }
 
-            let peer_queue = Arc::new(Mutex::new(VecDeque::from(peers.clone())));
-            let worker_count = peers.len().clamp(1, max_peers_per_file);
-            let per_peer_kbps = if max_dl_kbps > 0 {
-                (max_dl_kbps / worker_count as u32).max(1)
-            } else {
-                0
-            };
+            // Refresh current server list in case servers were added/updated while waiting
+            let cur_servers: Vec<(Ipv4Addr, u16)> = rt
+                .state
+                .lock()
+                .map(|s| s.servers.iter().map(|srv| (srv.ip, srv.port)).collect())
+                .unwrap_or_else(|_| servers.clone());
 
-            let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                let q = peer_queue.clone();
-                let sh = shared.clone();
-                let rt_w = rt.clone();
-                let cancel_w = cancel.clone();
-                let nick_w = nick.clone();
-                let proxy_w = proxy.clone();
-                handles.push(std::thread::spawn(move || {
-                    while !cancel_w.load(Ordering::Acquire) && !rt_w.shutdown.load(Ordering::Acquire)
-                    {
-                        let done = sh
-                            .lock()
-                            .map(|c| c.snap.bitmap.completed_bytes() >= file_size)
-                            .unwrap_or(true);
-                        if done {
-                            break;
-                        }
-                        let next_peer = q.lock().ok().and_then(|mut dq| dq.pop_front());
-                        let Some((pip, pport, origin_label)) = next_peer else {
-                            break;
-                        };
-                        let peer_addr_str = format!("{pip}:{pport}");
-                        if let Ok(mut st) = rt_w.state.lock()
-                            && let Some(dl) =
-                                st.downloads.iter_mut().find(|d| d.id == download_id)
-                        {
-                            if let Some(p) = dl
-                                .active_peers
-                                .iter_mut()
-                                .find(|p| p.address == peer_addr_str)
-                            {
-                                p.status = "Connecting".to_string();
-                                p.speed_bps = 0;
-                                if p.origin.is_empty() {
-                                    p.origin = origin_label.to_string();
-                                }
-                            } else {
-                                dl.active_peers.push(PeerSourceInfo {
-                                    address: peer_addr_str.clone(),
-                                    user_name: String::new(),
-                                    client_version: String::new(),
-                                    origin: origin_label.to_string(),
-                                    remote_file_name: String::new(),
-                                    available_parts: Vec::new(),
-                                    status: "Connecting".to_string(),
-                                    speed_bps: 0,
-                                    downloaded_bytes: 0,
-                                });
-                            }
-                        }
+            // 1. Discover HighID peer sources (connected TCP server OP_GETSOURCES + UDP OP_GLOBGETSOURCES)
+            let mut peers: Vec<(Ipv4Addr, u16, &'static str)> = Vec::new();
+            let mut seen: HashSet<(Ipv4Addr, u16)> = HashSet::new();
+            if !cur_servers.is_empty() {
+                let _ = ensure_server_connected_for_work(&rt);
+                if let Ok(mut tx_guard) = rt.server_tx.lock()
+                    && let Some(ref mut tx) = *tx_guard
+                {
+                    let pkt = network::build_get_sources_packet(&file_hash, file_size);
+                    let _ = tx.write_all(&pkt);
+                }
 
-                        let mut last_ui_sync = Instant::now();
-                        let mut peer_bytes = 0u64;
-                        let res = network::download_from_peer_shared(
-                            pip,
-                            pport,
-                            &nick_w,
-                            client_port,
-                            user_hash,
-                            per_peer_kbps,
-                            proxy_w.as_ref(),
-                            &sh,
-                            &cancel_w,
-                            |upd, cur_snap| {
-                                peer_bytes += upd.bytes_received_delta;
-                                let has_meta = upd.user_name.is_some()
-                                    || upd.client_version.is_some()
-                                    || upd.remote_file_name.is_some()
-                                    || upd.available_parts.is_some();
-                                let should_sync = has_meta
-                                    || ((upd.bytes_received_delta > 0 || upd.queue_rank.is_some())
-                                        && last_ui_sync.elapsed() >= Duration::from_millis(120));
-                                if should_sync
-                                    && let Ok(mut st) = rt_w.state.lock()
-                                    && let Some(dl) =
-                                        st.downloads.iter_mut().find(|d| d.id == download_id)
-                                {
-                                    if let Some(p) = dl
-                                        .active_peers
-                                        .iter_mut()
-                                        .find(|p| p.address == peer_addr_str)
-                                    {
-                                        if let Some(u) = upd.user_name {
-                                            p.user_name = u;
-                                        }
-                                        if let Some(v) = upd.client_version {
-                                            p.client_version = v;
-                                        }
-                                        if let Some(rn) = upd.remote_file_name {
-                                            p.remote_file_name = rn;
-                                        }
-                                        if let Some(parts) = upd.available_parts {
-                                            p.available_parts = parts;
-                                        }
-                                        if upd.queue_rank.is_some() {
-                                            p.status = format!("On Queue (QR {})", upd.queue_rank.unwrap());
-                                        } else if upd.bytes_received_delta > 0 {
-                                            p.status = "Downloading".to_string();
-                                        }
-                                        if upd.speed_bps > 0 || upd.bytes_received_delta > 0 {
-                                            p.speed_bps = upd.speed_bps;
-                                        }
-                                        p.downloaded_bytes = peer_bytes;
-                                    }
-                                    if upd.bytes_received_delta > 0 {
-                                        dl.status = DownloadStatus::Downloading;
-                                        dl.sources_active = dl
-                                            .active_peers
-                                            .iter()
-                                            .filter(|p| p.status == "Downloading")
-                                            .count()
-                                            as u32;
-                                        dl.speed_bps =
-                                            dl.active_peers.iter().map(|p| p.speed_bps).sum();
-                                        dl.transferred = cur_snap.transferred_bytes;
-                                        dl.completed_bytes = cur_snap.bitmap.completed_bytes();
-                                        dl.gaps = cur_snap.bitmap.to_amule_gaps();
-                                        dl.bitmap = Some(cur_snap.bitmap.clone());
-                                        last_ui_sync = Instant::now();
-                                    }
-                                }
-                            },
-                        );
+                let udp_peers = network::query_udp_sources(&cur_servers, &file_hash, file_size);
+                for p in udp_peers {
+                    if seen.insert(p) {
+                        peers.push((p.0, p.1, "UDP Global"));
+                    }
+                }
 
-                        if let Ok(mut st) = rt_w.state.lock()
-                            && let Some(dl) =
-                                st.downloads.iter_mut().find(|d| d.id == download_id)
-                        {
-                            if let Some(p) = dl
-                                .active_peers
-                                .iter_mut()
-                                .find(|p| p.address == peer_addr_str)
-                            {
-                                p.speed_bps = 0;
-                                p.downloaded_bytes = peer_bytes;
-                                p.status = match res {
-                                    Ok(got) if got > 0 => "Finished".to_string(),
-                                    Ok(_) => {
-                                        if p.status.starts_with("On Queue")
-                                            || p.status.starts_with("Queued")
-                                        {
-                                            p.status.clone()
-                                        } else {
-                                            "Idle".to_string()
-                                        }
-                                    }
-                                    Err(_) => "Unreachable".to_string(),
-                                };
-                            }
-                            dl.sources_active = dl
-                                .active_peers
-                                .iter()
-                                .filter(|p| p.status == "Downloading")
-                                .count() as u32;
-                            dl.speed_bps = dl.active_peers.iter().map(|p| p.speed_bps).sum();
+                let wait_until = Instant::now() + Duration::from_millis(1200);
+                while Instant::now() < wait_until
+                    && !cancel.load(Ordering::Acquire)
+                    && !rt.shutdown.load(Ordering::Acquire)
+                {
+                    let tcp_count = rt
+                        .found_sources
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&file_hash).map(|v| v.len()))
+                        .unwrap_or(0);
+                    if tcp_count > 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+
+                if let Ok(map) = rt.found_sources.lock()
+                    && let Some(tcp_peers) = map.get(&file_hash)
+                {
+                    for &p in tcp_peers {
+                        if seen.insert(p) {
+                            peers.push((p.0, p.1, "eD2K Server"));
                         }
                     }
-                }));
-            }
-
-            for h in handles {
-                let _ = h.join();
-            }
-
-            // Durable flush after each round
-            if let Ok(mut ctx) = shared.lock() {
-                let network::SharedDownloadContext { store, snap, .. } = &mut *ctx;
-                let _ = store.flush_durable(snap);
-                if let Ok(mut st) = rt.state.lock()
-                    && let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id)
-                {
-                    dl.transferred = snap.transferred_bytes;
-                    dl.completed_bytes = snap.bitmap.completed_bytes();
-                    dl.gaps = snap.bitmap.to_amule_gaps();
-                    dl.bitmap = Some(snap.bitmap.clone());
                 }
             }
-            let _ = round;
+
+            if let Ok(mut st) = rt.state.lock() {
+                if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id) {
+                    dl.sources_total = dl.sources_total.max(peers.len() as u32);
+                    dl.status = if peers.is_empty() {
+                        DownloadStatus::Waiting
+                    } else {
+                        DownloadStatus::Downloading
+                    };
+                }
+                if first_cycle || !peers.is_empty() {
+                    st.push_log(
+                        LogLevel::Info,
+                        "Download",
+                        format!(
+                            "Found {} HighID peer source(s) for {} ({}).",
+                            peers.len(),
+                            file_name,
+                            format_bytes(file_size)
+                        ),
+                    );
+                }
+            }
+            first_cycle = false;
+
+            if cancel.load(Ordering::Acquire) || rt.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+
+            if !peers.is_empty() {
+                let peer_queue = Arc::new(Mutex::new(VecDeque::from(peers.clone())));
+                let worker_count = peers.len().clamp(1, max_peers_per_file);
+                let per_peer_kbps = if max_dl_kbps > 0 {
+                    (max_dl_kbps / worker_count as u32).max(1)
+                } else {
+                    0
+                };
+
+                let mut handles = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let q = peer_queue.clone();
+                    let sh = shared.clone();
+                    let rt_w = rt.clone();
+                    let cancel_w = cancel.clone();
+                    let nick_w = nick.clone();
+                    let proxy_w = proxy.clone();
+                    handles.push(std::thread::spawn(move || {
+                        while !cancel_w.load(Ordering::Acquire)
+                            && !rt_w.shutdown.load(Ordering::Acquire)
+                        {
+                            let done = sh
+                                .lock()
+                                .map(|c| c.snap.bitmap.completed_bytes() >= file_size)
+                                .unwrap_or(true);
+                            if done {
+                                break;
+                            }
+                            let next_peer = q.lock().ok().and_then(|mut dq| dq.pop_front());
+                            let Some((pip, pport, origin_label)) = next_peer else {
+                                break;
+                            };
+                            let peer_addr_str = format!("{pip}:{pport}");
+                            if let Ok(mut st) = rt_w.state.lock()
+                                && let Some(dl) =
+                                    st.downloads.iter_mut().find(|d| d.id == download_id)
+                            {
+                                if let Some(p) = dl
+                                    .active_peers
+                                    .iter_mut()
+                                    .find(|p| p.address == peer_addr_str)
+                                {
+                                    p.status = "Connecting".to_string();
+                                    p.speed_bps = 0;
+                                    if p.origin.is_empty() {
+                                        p.origin = origin_label.to_string();
+                                    }
+                                } else {
+                                    dl.active_peers.push(PeerSourceInfo {
+                                        address: peer_addr_str.clone(),
+                                        user_name: String::new(),
+                                        client_version: String::new(),
+                                        origin: origin_label.to_string(),
+                                        remote_file_name: String::new(),
+                                        available_parts: Vec::new(),
+                                        status: "Connecting".to_string(),
+                                        speed_bps: 0,
+                                        downloaded_bytes: 0,
+                                    });
+                                }
+                            }
+
+                            let mut last_ui_sync = Instant::now();
+                            let mut peer_bytes = 0u64;
+                            let res = network::download_from_peer_shared(
+                                pip,
+                                pport,
+                                &nick_w,
+                                client_port,
+                                user_hash,
+                                per_peer_kbps,
+                                proxy_w.as_ref(),
+                                &sh,
+                                &cancel_w,
+                                |upd, cur_snap| {
+                                    peer_bytes += upd.bytes_received_delta;
+                                    let has_meta = upd.user_name.is_some()
+                                        || upd.client_version.is_some()
+                                        || upd.remote_file_name.is_some()
+                                        || upd.available_parts.is_some();
+                                    let should_sync = has_meta
+                                        || ((upd.bytes_received_delta > 0
+                                            || upd.queue_rank.is_some())
+                                            && last_ui_sync.elapsed() >= Duration::from_millis(120));
+                                    if should_sync
+                                        && let Ok(mut st) = rt_w.state.lock()
+                                        && let Some(dl) =
+                                            st.downloads.iter_mut().find(|d| d.id == download_id)
+                                    {
+                                        if let Some(p) = dl
+                                            .active_peers
+                                            .iter_mut()
+                                            .find(|p| p.address == peer_addr_str)
+                                        {
+                                            if let Some(u) = upd.user_name {
+                                                p.user_name = u;
+                                            }
+                                            if let Some(v) = upd.client_version {
+                                                p.client_version = v;
+                                            }
+                                            if let Some(rn) = upd.remote_file_name {
+                                                p.remote_file_name = rn;
+                                            }
+                                            if let Some(parts) = upd.available_parts {
+                                                p.available_parts = parts;
+                                            }
+                                            if let Some(qr) = upd.queue_rank {
+                                                p.status = format!("On Queue (QR {qr})");
+                                            } else if upd.bytes_received_delta > 0 {
+                                                p.status = "Downloading".to_string();
+                                            }
+                                            if upd.speed_bps > 0 || upd.bytes_received_delta > 0 {
+                                                p.speed_bps = upd.speed_bps;
+                                            }
+                                            p.downloaded_bytes = peer_bytes;
+                                        }
+                                        if upd.bytes_received_delta > 0 {
+                                            dl.status = DownloadStatus::Downloading;
+                                            dl.sources_active = dl
+                                                .active_peers
+                                                .iter()
+                                                .filter(|p| p.status == "Downloading")
+                                                .count()
+                                                as u32;
+                                            dl.speed_bps =
+                                                dl.active_peers.iter().map(|p| p.speed_bps).sum();
+                                            dl.transferred = cur_snap.transferred_bytes;
+                                            dl.completed_bytes = cur_snap.bitmap.completed_bytes();
+                                            dl.gaps = cur_snap.bitmap.to_amule_gaps();
+                                            dl.bitmap = Some(cur_snap.bitmap.clone());
+                                            last_ui_sync = Instant::now();
+                                        }
+                                    }
+                                },
+                            );
+
+                            if let Ok(mut st) = rt_w.state.lock()
+                                && let Some(dl) =
+                                    st.downloads.iter_mut().find(|d| d.id == download_id)
+                            {
+                                if let Some(p) = dl
+                                    .active_peers
+                                    .iter_mut()
+                                    .find(|p| p.address == peer_addr_str)
+                                {
+                                    p.speed_bps = 0;
+                                    p.downloaded_bytes = peer_bytes;
+                                    p.status = match res {
+                                        Ok(got) if got > 0 => "Finished".to_string(),
+                                        Ok(_) => {
+                                            if p.status.starts_with("On Queue")
+                                                || p.status.starts_with("Queued")
+                                            {
+                                                p.status.clone()
+                                            } else {
+                                                "Idle".to_string()
+                                            }
+                                        }
+                                        Err(_) => "Unreachable".to_string(),
+                                    };
+                                }
+                                dl.sources_active = dl
+                                    .active_peers
+                                    .iter()
+                                    .filter(|p| p.status == "Downloading")
+                                    .count() as u32;
+                                dl.speed_bps = dl.active_peers.iter().map(|p| p.speed_bps).sum();
+                            }
+                        }
+                    }));
+                }
+
+                for h in handles {
+                    let _ = h.join();
+                }
+
+                // Durable flush after each round
+                if let Ok(mut ctx) = shared.lock() {
+                    let network::SharedDownloadContext { store, snap, .. } = &mut *ctx;
+                    let _ = store.flush_durable(snap);
+                    if let Ok(mut st) = rt.state.lock()
+                        && let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id)
+                    {
+                        dl.transferred = snap.transferred_bytes;
+                        dl.completed_bytes = snap.bitmap.completed_bytes();
+                        dl.gaps = snap.bitmap.to_amule_gaps();
+                        dl.bitmap = Some(snap.bitmap.clone());
+                    }
+                }
+            }
+
+            let after_bytes = shared
+                .lock()
+                .map(|c| c.snap.bitmap.completed_bytes())
+                .unwrap_or(file_size);
+            if after_bytes >= file_size {
+                break;
+            }
+
+            let made_progress = after_bytes > before_bytes;
+            if made_progress {
+                no_progress_streak = 0;
+            } else {
+                no_progress_streak = no_progress_streak.saturating_add(1);
+                if let Ok(mut st) = rt.state.lock()
+                    && let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id)
+                    && dl.status == DownloadStatus::Downloading
+                {
+                    dl.status = DownloadStatus::Waiting;
+                    dl.speed_bps = 0;
+                    dl.sources_active = 0;
+                }
+            }
+
+            let delay = compute_source_reask_delay(made_progress, no_progress_streak);
+            if !sleep_interruptible(delay, &cancel, &rt.shutdown) {
+                break;
+            }
         }
 
         // Unwrap SharedDownloadContext cleanly (all worker threads have joined)
