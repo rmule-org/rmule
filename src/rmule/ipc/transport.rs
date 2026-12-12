@@ -82,6 +82,7 @@ impl Write for LocalStream {
 pub struct LocalListener {
     endpoint_path: PathBuf,
     auth_token: Option<String>,
+    _instance_lock: crate::rmule::storage::platform::InstanceLock,
     #[cfg(unix)]
     inner: std::os::unix::net::UnixListener,
     #[cfg(windows)]
@@ -95,6 +96,11 @@ impl LocalListener {
         {
             fs::create_dir_all(parent)?;
         }
+
+        // Acquire an OS-level exclusive lock BEFORE touching the socket/endpoint file
+        // so concurrent GUI/CLI auto-spawns cannot unlink a live daemon's socket.
+        let lock_path = PathBuf::from(format!("{}.lock", endpoint_path.display()));
+        let instance_lock = crate::rmule::storage::platform::InstanceLock::try_acquire(&lock_path)?;
 
         // Check if an existing daemon is already alive at this endpoint
         if connect(endpoint_path).is_ok() {
@@ -116,6 +122,7 @@ impl LocalListener {
             Ok(Self {
                 endpoint_path: endpoint_path.to_path_buf(),
                 auth_token: None,
+                _instance_lock: instance_lock,
                 inner,
             })
         }
@@ -130,6 +137,7 @@ impl LocalListener {
             Ok(Self {
                 endpoint_path: endpoint_path.to_path_buf(),
                 auth_token: Some(token),
+                _instance_lock: instance_lock,
                 inner,
             })
         }

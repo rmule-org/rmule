@@ -941,3 +941,21 @@ fn test_remove_download_waits_for_worker_and_prevents_resurrection() {
     let (loaded, _) = crate::rmule::storage::rmdf::load_rmdl_directory(&temp_dir);
     assert!(loaded.is_empty(), "removed download must not resurrect");
 }
+
+#[test]
+fn test_local_listener_instance_lock_prevents_concurrent_bind() {
+    use super::transport::LocalListener;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let endpoint = tmp.path().join("singleton_rmuled.sock");
+
+    let first = LocalListener::bind(&endpoint).expect("first bind succeeds");
+    let second_err = LocalListener::bind(&endpoint)
+        .err()
+        .expect("second bind must fail while first holds instance lock");
+    assert_eq!(second_err.kind(), std::io::ErrorKind::AddrInUse);
+
+    drop(first);
+    let third = LocalListener::bind(&endpoint).expect("re-bind succeeds after release");
+    drop(third);
+}
