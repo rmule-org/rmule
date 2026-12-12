@@ -176,6 +176,7 @@ pub struct RMuleApp {
     pub temp_free_bytes: Option<u64>,
     pub active_search_id: Option<u64>,
     pub live_poll_active: bool,
+    pub last_state_rev: u64,
     pub search_results: Vec<SearchResult>,
     pub detected_amule_dirs: Vec<PathBuf>,
     pub last_import_report: Option<ImportReport>,
@@ -429,6 +430,7 @@ impl RMuleApp {
             temp_free_bytes: None,
             active_search_id: None,
             live_poll_active: false,
+            last_state_rev: 0,
             search_results: Vec::new(),
             detected_amule_dirs: detected.clone(),
             last_import_report: None,
@@ -540,6 +542,7 @@ impl RMuleApp {
             || self.config.min_free_disk_mb != snap.config.min_free_disk_mb;
 
         self.daemon_pid = Some(snap.pid);
+        self.last_state_rev = snap.state_rev;
         self.config = snap.config;
         if config_changed {
             self.sync_pref_inputs(window, cx);
@@ -626,56 +629,60 @@ impl RMuleApp {
         }
         self.live_poll_active = true;
         let ipc = self.ipc.clone();
+        let initial_rev = self.last_state_rev;
         cx.spawn_in(window, async move |this, cx| {
             let mut fast_mode = true;
+            let mut known_rev = initial_rev;
             loop {
                 let delay_ms = if fast_mode { 400 } else { 1200 };
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(delay_ms))
                     .await;
                 let ipc_step = ipc.clone();
+                let req = RpcRequest::GetStateIfChanged {
+                    since_rev: known_rev,
+                };
                 let res = cx
                     .background_executor()
-                    .spawn(async move { ipc_step.call(RpcRequest::GetState) })
+                    .spawn(async move { ipc_step.call(req) })
                     .await;
 
                 let mut keep_going = false;
                 let updated = this.update_in(cx, |app, window, cx| {
-                    if let Ok(RpcResponse::State { snapshot, .. }) = res {
-                        let is_fast = snapshot.searches.iter().any(|s| s.in_progress)
-                            || snapshot.ed2k_state == ConnectionState::Connecting
-                            || snapshot.kad_state == ConnectionState::Connecting;
-                        fast_mode = is_fast;
-                        let active = is_fast
-                            || snapshot
-                                .downloads
-                                .iter()
-                                .any(|d| d.status == DownloadStatus::Downloading)
-                            || !snapshot.uploads.is_empty()
-                            || app.active_tab == NavTab::Statistics;
-
-                        // Avoid redundant Metal/GPUI re-renders when nothing changed
-                        let changed = app.ed2k_state != snapshot.ed2k_state
-                            || app.kad_state != snapshot.kad_state
-                            || app.kad_nodes.len() != snapshot.kad_nodes.len()
-                            || app.downloads.len() != snapshot.downloads.len()
-                            || app.uploads.len() != snapshot.uploads.len()
-                            || app.disk_space_warning != snapshot.disk_space_warning
-                            || app.temp_free_bytes != snapshot.temp_free_bytes
-                            || app.active_tab == NavTab::Statistics
-                            || is_fast
-                            || app.downloads.iter().zip(snapshot.downloads.iter()).any(|(a, b)| {
-                                a.completed_bytes != b.completed_bytes
-                                    || a.speed_bps != b.speed_bps
-                                    || a.status != b.status
-                                    || a.sources_active != b.sources_active
-                            });
-
-                        app.apply_daemon_snapshot(*snapshot, window, cx);
-                        if changed {
-                            cx.notify();
+                    match res {
+                        Ok(RpcResponse::Unchanged { state_rev }) => {
+                            known_rev = state_rev;
+                            let is_fast = app.search_sessions.iter().any(|s| s.in_progress)
+                                || app.ed2k_state == ConnectionState::Connecting
+                                || app.kad_state == ConnectionState::Connecting;
+                            fast_mode = is_fast;
+                            keep_going = is_fast
+                                || app
+                                    .downloads
+                                    .iter()
+                                    .any(|d| d.status == DownloadStatus::Downloading)
+                                || !app.uploads.is_empty()
+                                || app.active_tab == NavTab::Statistics;
                         }
-                        keep_going = active;
+                        Ok(RpcResponse::State { snapshot, .. }) => {
+                            known_rev = snapshot.state_rev;
+                            let is_fast = snapshot.searches.iter().any(|s| s.in_progress)
+                                || snapshot.ed2k_state == ConnectionState::Connecting
+                                || snapshot.kad_state == ConnectionState::Connecting;
+                            fast_mode = is_fast;
+                            let active = is_fast
+                                || snapshot
+                                    .downloads
+                                    .iter()
+                                    .any(|d| d.status == DownloadStatus::Downloading)
+                                || !snapshot.uploads.is_empty()
+                                || app.active_tab == NavTab::Statistics;
+
+                            app.apply_daemon_snapshot(*snapshot, window, cx);
+                            cx.notify();
+                            keep_going = active;
+                        }
+                        _ => {}
                     }
                     if !keep_going {
                         app.live_poll_active = false;
@@ -772,6 +779,9 @@ impl RMuleApp {
                 Ok(RpcResponse::Pong { pid, .. }) => {
                     app.daemon_pid = Some(pid);
                     cx.notify();
+                }
+                Ok(RpcResponse::Unchanged { state_rev }) => {
+                    app.last_state_rev = state_rev;
                 }
                 Err(e) => {
                     app.daemon_pid = None;

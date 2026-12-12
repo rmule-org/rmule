@@ -636,3 +636,73 @@ fn test_ipfilter_enforcement_level_and_dedup() {
     st.config.ip_filter_enabled = false;
     assert!(!st.is_peer_ip_blocked(Ipv4Addr::new(10, 0, 0, 5)));
 }
+
+#[test]
+fn test_rpc_get_state_if_changed_skips_unchanged_snapshot() {
+    use std::net::Ipv4Addr;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let endpoint = tmp.path().join("rev_test.sock");
+    let config_dir = tmp.path().join("cfg");
+    std::fs::create_dir_all(&config_dir).expect("create cfg dir");
+    std::fs::write(
+        config_dir.join("rmule.conf"),
+        format!(
+            "[eMule]\nTempDir={}\nIncomingDir={}\nPort=0\n",
+            tmp.path().join("temp").display(),
+            tmp.path().join("incoming").display()
+        ),
+    )
+    .expect("write rmule.conf");
+
+    let server = DaemonServer::new(endpoint.clone(), config_dir);
+    let handle = std::thread::spawn(move || {
+        let _ = server.run_forever();
+    });
+
+    let client = IpcClient::new(endpoint);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while client.call(RpcRequest::Ping).is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let rev1 = match client.call(RpcRequest::GetState).expect("initial state") {
+        RpcResponse::State { snapshot, .. } => {
+            assert!(snapshot.state_rev >= 1);
+            snapshot.state_rev
+        }
+        other => panic!("expected State, got {other:?}"),
+    };
+
+    // Unchanged revision returns lightweight Unchanged response without snapshot
+    match client
+        .call(RpcRequest::GetStateIfChanged { since_rev: rev1 })
+        .expect("unchanged call")
+    {
+        RpcResponse::Unchanged { state_rev } => assert_eq!(state_rev, rev1),
+        other => panic!("expected Unchanged, got {other:?}"),
+    }
+
+    // Mutating request advances state_rev
+    client
+        .call(RpcRequest::AddServer {
+            name: "RevTestServer".into(),
+            ip: Ipv4Addr::new(198, 51, 100, 9),
+            port: 4661,
+        })
+        .expect("add server");
+
+    match client
+        .call(RpcRequest::GetStateIfChanged { since_rev: rev1 })
+        .expect("changed call")
+    {
+        RpcResponse::State { snapshot, .. } => {
+            assert!(snapshot.state_rev > rev1);
+            assert!(snapshot.servers.iter().any(|s| s.name == "RevTestServer"));
+        }
+        other => panic!("expected State after mutation, got {other:?}"),
+    }
+
+    client.call(RpcRequest::Shutdown).expect("shutdown");
+    let _ = handle.join();
+}
