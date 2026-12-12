@@ -266,3 +266,103 @@ fn test_add_ed2k_link_auto_starts_download_and_respects_paused_config() {
     let _ = client.call(RpcRequest::Shutdown);
     let _ = handle.join();
 }
+
+#[test]
+fn test_daemon_auto_resumes_active_rmdl_downloads_on_startup() {
+    use crate::rmule::config as rmule_config;
+    use crate::rmule::model::{Priority, RMuleConfig};
+    use crate::rmule::storage::bitmap::TransferBitmap;
+    use crate::rmule::storage::rmdf::{RmdlSnapshot, save_rmdl_atomic};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config_dir = tmp.path().join("cfg");
+    let temp_dir = tmp.path().join("temp");
+    let incoming_dir = tmp.path().join("incoming");
+    std::fs::create_dir_all(&config_dir).expect("create cfg");
+    std::fs::create_dir_all(&temp_dir).expect("create temp");
+
+    // Pre-write rmule.toml pointing TempDir/IncomingDir to tempdir
+    let mut cfg = RMuleConfig::default();
+    cfg.temp_dir = temp_dir.display().to_string();
+    cfg.incoming_dir = incoming_dir.display().to_string();
+    cfg.tcp_port = 0; // disable inbound P2P listener in unit test
+    std::fs::write(
+        config_dir.join("rmule.toml"),
+        rmule_config::format_rmule_toml(&cfg),
+    )
+    .expect("write rmule.toml");
+
+    let make_snap = |name: &str, hash_byte: u8, status: DownloadStatus| RmdlSnapshot {
+        flags: 0,
+        status,
+        priority: Priority::Auto,
+        category: 0,
+        file_size: 8192,
+        ed2k_md4: [hash_byte; 16],
+        created_at: 1000,
+        updated_at: 1000,
+        last_seen_complete: 0,
+        transferred_bytes: 0,
+        file_name: name.to_string(),
+        target_dir: temp_dir.display().to_string(),
+        file_type: "Any".to_string(),
+        part_file_alias: None,
+        aich_hash: None,
+        blake3_root: None,
+        ed2k_part_hashes: Vec::new(),
+        blake3_chunk_hashes: Vec::new(),
+        bitmap: TransferBitmap::new(8192),
+        cached_peers: Vec::new(),
+        raw_tags: Vec::new(),
+    };
+
+    let active_snap = make_snap("resume_me.bin", 0xAA, DownloadStatus::Downloading);
+    let paused_snap = make_snap("stay_paused.bin", 0xBB, DownloadStatus::Paused);
+    save_rmdl_atomic(&temp_dir.join(active_snap.rmdl_file_name()), &active_snap)
+        .expect("save active rmdl");
+    save_rmdl_atomic(&temp_dir.join(paused_snap.rmdl_file_name()), &paused_snap)
+        .expect("save paused rmdl");
+
+    let endpoint = tmp.path().join("rmuled_resume_test.sock");
+    let server = DaemonServer::new(endpoint.clone(), config_dir);
+    let handle = std::thread::spawn(move || {
+        let _ = server.run_forever();
+    });
+
+    let client = IpcClient::new(endpoint);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if client.call(RpcRequest::Ping).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Active task's worker must auto-spawn and open/create its .rmpart file
+    let active_part = temp_dir.join(active_snap.rmpart_file_name());
+    let wait_part = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_part && !active_part.is_file() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        active_part.is_file(),
+        "auto-resumed worker should have opened/created {active_part:?}"
+    );
+    // Paused task must remain Paused and not spawn a worker
+    assert!(!temp_dir.join(paused_snap.rmpart_file_name()).exists());
+
+    match client.call(RpcRequest::GetState).expect("state") {
+        RpcResponse::State { snapshot, .. } => {
+            let p = snapshot
+                .downloads
+                .iter()
+                .find(|d| d.file_name == "stay_paused.bin")
+                .expect("paused item");
+            assert_eq!(p.status, DownloadStatus::Paused);
+        }
+        other => panic!("expected State, got {other:?}"),
+    }
+
+    let _ = client.call(RpcRequest::Shutdown);
+    let _ = handle.join();
+}
