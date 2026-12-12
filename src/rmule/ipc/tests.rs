@@ -845,6 +845,7 @@ fn test_concurrent_ensure_server_connected_establishes_single_session() {
         active_local_search_id: Arc::new(AtomicU64::new(0)),
         search_cancels: Arc::new(Mutex::new(HashMap::new())),
         download_cancels: Arc::new(Mutex::new(HashMap::new())),
+        download_locks: Arc::new(Mutex::new(HashMap::new())),
         found_sources: Arc::new(Mutex::new(HashMap::new())),
         upload_ctrl: Arc::new(crate::rmule::network::UploadController::new(4)),
         server_connect_lock: Mutex::new(()),
@@ -879,4 +880,64 @@ fn test_concurrent_ensure_server_connected_establishes_single_session() {
     rt.shutdown.store(true, Ordering::Release);
     stop_srv.store(true, Ordering::Release);
     let _ = srv_handle.join();
+}
+
+#[test]
+fn test_remove_download_waits_for_worker_and_prevents_resurrection() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let endpoint = tmp.path().join("rm_resurrect.sock");
+    let config_dir = tmp.path().join("cfg");
+    let temp_dir = tmp.path().join("temp");
+    let incoming_dir = tmp.path().join("incoming");
+    std::fs::create_dir_all(&config_dir).expect("create cfg dir");
+    std::fs::write(
+        config_dir.join("rmule.conf"),
+        format!(
+            "[eMule]\nTempDir={}\nIncomingDir={}\nPort=0\n",
+            temp_dir.display(),
+            incoming_dir.display()
+        ),
+    )
+    .expect("write rmule.conf");
+
+    let server = DaemonServer::new(endpoint.clone(), config_dir.clone());
+    let handle = std::thread::spawn(move || {
+        let _ = server.run_forever();
+    });
+
+    let client = IpcClient::new(endpoint);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while client.call(RpcRequest::Ping).is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let hash_hex = "0123456789ABCDEF0123456789ABCDEF";
+    let link = format!("ed2k://|file|delete_race.bin|1048576|{hash_hex}|/");
+    let dl_id = match client
+        .call(RpcRequest::AddEd2kLinks { text: link })
+        .expect("add link")
+    {
+        RpcResponse::State { snapshot, .. } => snapshot.downloads[0].id,
+        other => panic!("expected State, got {other:?}"),
+    };
+
+    // Give worker a moment to open PartStore, then remove the download while worker is active
+    std::thread::sleep(Duration::from_millis(120));
+    client
+        .call(RpcRequest::DownloadAction {
+            id: dl_id,
+            action: DownloadAction::Remove,
+        })
+        .expect("remove download");
+
+    // Neither .rmdl nor .rmpart may exist after Remove completes
+    assert!(!temp_dir.join(format!("{hash_hex}.rmdl")).exists());
+    assert!(!temp_dir.join(format!("{hash_hex}.rmpart")).exists());
+
+    client.call(RpcRequest::Shutdown).expect("shutdown");
+    let _ = handle.join();
+
+    // Even after daemon shutdown, temp_dir must remain clean (no resurrection on restart)
+    let (loaded, _) = crate::rmule::storage::rmdf::load_rmdl_directory(&temp_dir);
+    assert!(loaded.is_empty(), "removed download must not resurrect");
 }
