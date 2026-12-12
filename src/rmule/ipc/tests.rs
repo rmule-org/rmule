@@ -766,3 +766,117 @@ fn test_bound_found_sources_and_prune_search_sessions() {
     assert_eq!(evicted, vec![2]);
     assert_eq!(sessions.iter().map(|s| s.id).collect::<Vec<_>>(), vec![1, 3]);
 }
+
+#[test]
+fn test_concurrent_ensure_server_connected_establishes_single_session() {
+    use crate::rmule::model::{Priority, ServerEntry};
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    // Mock eD2K server that delays 60ms before replying OP_IDCHANGE + OP_SERVERSTATUS
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock ed2k server");
+    let srv_port = listener.local_addr().unwrap().port();
+    let accepted_count = Arc::new(AtomicUsize::new(0));
+    let stop_srv = Arc::new(AtomicBool::new(false));
+    let accepted_bg = accepted_count.clone();
+    let stop_bg = stop_srv.clone();
+    let _ = listener.set_nonblocking(true);
+
+    let srv_handle = std::thread::spawn(move || {
+        let mut live_conns = Vec::new();
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    accepted_bg.fetch_add(1, Ordering::AcqRel);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = [0u8; 512];
+                    let _ = stream.read(&mut buf);
+                    std::thread::sleep(Duration::from_millis(60));
+                    // OP_IDCHANGE (0x40): HighID 0x02000001
+                    let mut reply = Vec::new();
+                    reply.extend_from_slice(&[0xE3, 0x05, 0x00, 0x00, 0x00, 0x40, 0x01, 0x00, 0x00, 0x02]);
+                    // OP_SERVERSTATUS (0x34): 100 users, 500 files
+                    reply.extend_from_slice(&[0xE3, 0x09, 0x00, 0x00, 0x00, 0x34]);
+                    reply.extend_from_slice(&100u32.to_le_bytes());
+                    reply.extend_from_slice(&500u32.to_le_bytes());
+                    let _ = stream.write_all(&reply);
+                    live_conns.push(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut state = super::server::DaemonState::new(tmp.path().to_path_buf());
+    state.servers = vec![ServerEntry {
+        id: 1,
+        name: "MockLocal".into(),
+        description: String::new(),
+        ip: Ipv4Addr::LOCALHOST,
+        port: srv_port,
+        dyn_ip: None,
+        users: 100,
+        max_users: 1000,
+        low_id_users: 0,
+        files: 500,
+        soft_files: 0,
+        hard_files: 0,
+        ping_ms: Some(1),
+        fail_count: 0,
+        priority: Priority::Normal,
+        version: String::new(),
+        is_static: true,
+        connected: false,
+        udp_flags: 0,
+        aux_ports: None,
+    }];
+    let rt = Arc::new(super::server::DaemonRuntime {
+        state: Arc::new(Mutex::new(state)),
+        shutdown: Arc::new(AtomicBool::new(false)),
+        session_gen: Arc::new(AtomicU64::new(0)),
+        server_tx: Arc::new(Mutex::new(None)),
+        active_local_search_id: Arc::new(AtomicU64::new(0)),
+        search_cancels: Arc::new(Mutex::new(HashMap::new())),
+        download_cancels: Arc::new(Mutex::new(HashMap::new())),
+        found_sources: Arc::new(Mutex::new(HashMap::new())),
+        upload_ctrl: Arc::new(crate::rmule::network::UploadController::new(4)),
+        server_connect_lock: Mutex::new(()),
+    });
+
+    // 4 concurrent workers call ensure_server_connected_for_work simultaneously
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let rt_c = rt.clone();
+        let b_c = barrier.clone();
+        handles.push(std::thread::spawn(move || {
+            b_c.wait();
+            super::server::ensure_server_connected_for_work(&rt_c)
+        }));
+    }
+    for h in handles {
+        assert!(h.join().unwrap(), "all workers should observe connected server");
+    }
+
+    assert_eq!(
+        rt.session_gen.load(Ordering::Acquire),
+        1,
+        "concurrent callers must not bump session_gen more than once"
+    );
+    assert_eq!(
+        accepted_count.load(Ordering::Acquire),
+        1,
+        "only one TCP connection should be established"
+    );
+
+    rt.shutdown.store(true, Ordering::Release);
+    stop_srv.store(true, Ordering::Release);
+    let _ = srv_handle.join();
+}
