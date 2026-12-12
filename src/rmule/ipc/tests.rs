@@ -495,3 +495,66 @@ fn test_daemon_persists_servers_friends_cancelled_and_kad_across_restart() {
         let _ = handle.join();
     }
 }
+
+#[test]
+fn test_remote_rpc_rejects_oversized_line_and_locks_out_bruteforce() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config_dir = tmp.path().join("cfg");
+    let endpoint = tmp.path().join("rmuled_sec_test.sock");
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("ephemeral port");
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let server = DaemonServer::new(endpoint.clone(), config_dir)
+        .with_remote_listen(format!("127.0.0.1:{port}"), "correct-secret".to_string());
+    let handle = std::thread::spawn(move || {
+        let _ = server.run_forever();
+    });
+
+    let good_client = IpcClient::remote("127.0.0.1", port, "correct-secret");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && good_client.call(RpcRequest::Ping).is_err() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // 1. Oversized (> 1 MiB) line without newline must be rejected cleanly
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        let junk = vec![b'A'; 1024 * 1024 + 64];
+        let _ = s.write_all(&junk);
+        let _ = s.flush();
+        let mut resp = String::new();
+        let mut reader = BufReader::new(s);
+        reader.read_line(&mut resp).expect("read oversized error");
+        assert!(
+            resp.contains("exceeds maximum allowed size"),
+            "unexpected oversized response: {resp}"
+        );
+    }
+
+    // 2. Five wrong passwords trigger temporary per-IP lockout
+    let bad_client = IpcClient::remote("127.0.0.1", port, "wrong-password");
+    for _ in 0..5 {
+        match bad_client.call(RpcRequest::Ping).expect("bad auth reply") {
+            RpcResponse::Error { message } => assert!(message.contains("Unauthorized")),
+            other => panic!("expected Unauthorized error, got {other:?}"),
+        }
+    }
+    // 6th attempt (even with valid password from same IP) is locked out
+    match good_client.call(RpcRequest::Ping).expect("lockout reply") {
+        RpcResponse::Error { message } => assert!(
+            message.contains("Too many failed authentication attempts"),
+            "unexpected lockout message: {message}"
+        ),
+        other => panic!("expected lockout error, got {other:?}"),
+    }
+
+    // Local IPC socket is unaffected and can shut down the daemon cleanly
+    let local_client = IpcClient::new(endpoint);
+    local_client.call(RpcRequest::Shutdown).expect("shutdown");
+    let _ = handle.join();
+}

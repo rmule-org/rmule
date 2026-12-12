@@ -26,9 +26,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -654,6 +654,56 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_REMOTE_RPC: usize = 32;
+const MAX_AUTH_FAILURES_BEFORE_LOCKOUT: u32 = 5;
+const AUTH_LOCKOUT_DURATION: Duration = Duration::from_secs(30);
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Default)]
+struct RemoteAuthLimiter {
+    entries: HashMap<IpAddr, (u32, Option<Instant>)>,
+}
+
+impl RemoteAuthLimiter {
+    fn is_locked(&mut self, ip: IpAddr) -> bool {
+        if let Some((_, Some(until))) = self.entries.get(&ip) {
+            if Instant::now() < *until {
+                return true;
+            }
+            self.entries.remove(&ip);
+        }
+        false
+    }
+
+    fn record_failure(&mut self, ip: IpAddr) {
+        if self.entries.len() >= 1024 && !self.entries.contains_key(&ip) {
+            let now = Instant::now();
+            self.entries
+                .retain(|_, (_, until)| until.is_some_and(|t| now < t));
+            if self.entries.len() >= 1024 {
+                self.entries.clear();
+            }
+        }
+        let entry = self.entries.entry(ip).or_insert((0, None));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.0 >= MAX_AUTH_FAILURES_BEFORE_LOCKOUT {
+            entry.1 = Some(Instant::now() + AUTH_LOCKOUT_DURATION);
+        }
+    }
+
+    fn record_success(&mut self, ip: IpAddr) {
+        self.entries.remove(&ip);
+    }
+}
+
 fn spawn_remote_rpc_listener(rt: Arc<DaemonRuntime>, bind_addr: String, password: String) {
     if password.trim().is_empty() {
         if let Ok(mut st) = rt.state.lock() {
@@ -691,23 +741,38 @@ fn spawn_remote_rpc_listener(rt: Arc<DaemonRuntime>, bind_addr: String, password
         );
     }
 
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let auth_limiter = Arc::new(Mutex::new(RemoteAuthLimiter::default()));
+
     std::thread::spawn(move || {
         while !rt.shutdown.load(Ordering::Acquire) {
             match listener.accept() {
-                Ok((stream, _peer)) => {
+                Ok((stream, peer)) => {
+                    let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                    if prev >= MAX_CONCURRENT_REMOTE_RPC {
+                        active_conns.fetch_sub(1, Ordering::AcqRel);
+                        drop(stream);
+                        continue;
+                    }
+                    let guard = ActiveConnGuard(active_conns.clone());
                     let _ = stream.set_nodelay(true);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                     let rt_c = rt.clone();
                     let pw = password.clone();
+                    let limiter = auth_limiter.clone();
+                    let peer_ip = peer.ip();
                     std::thread::spawn(move || {
-                        let _ = handle_stream(stream, rt_c, Some(pw));
+                        let _guard = guard;
+                        let _ = handle_stream(stream, rt_c, Some(pw), Some((peer_ip, limiter)));
                     });
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                Err(_) => break,
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
             }
         }
     });
@@ -720,32 +785,82 @@ fn handle_client(
 ) -> io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    handle_stream(stream, rt, expected_token)
+    handle_stream(stream, rt, expected_token, None)
+}
+
+fn write_rpc_response<W: Write>(stream: &mut W, response: &RpcResponse) -> io::Result<()> {
+    let mut payload = serde_json::to_string(response).unwrap_or_else(|_| {
+        "{\"status\":\"error\",\"message\":\"Serialization failure\"}".to_string()
+    });
+    payload.push('\n');
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()
 }
 
 fn handle_stream<S: Read + Write>(
     mut stream: S,
     rt: Arc<DaemonRuntime>,
     expected_token: Option<String>,
+    remote_auth: Option<(IpAddr, Arc<Mutex<RemoteAuthLimiter>>)>,
 ) -> io::Result<()> {
-    let mut line = String::new();
+    if let Some((ip, ref limiter)) = remote_auth
+        && limiter.lock().ok().is_some_and(|mut l| l.is_locked(ip))
     {
-        let mut reader = BufReader::new(&mut stream);
-        let n = reader.read_line(&mut line)?;
+        return write_rpc_response(
+            &mut stream,
+            &RpcResponse::Error {
+                message: "Too many failed authentication attempts; try again later.".to_string(),
+            },
+        );
+    }
+
+    let mut raw = Vec::new();
+    {
+        let mut reader = BufReader::new((&mut stream).take((MAX_RPC_LINE_BYTES + 1) as u64));
+        let n = reader.read_until(b'\n', &mut raw)?;
         if n == 0 {
             return Ok(());
         }
     }
+    if raw.len() > MAX_RPC_LINE_BYTES {
+        return write_rpc_response(
+            &mut stream,
+            &RpcResponse::Error {
+                message: "RPC request exceeds maximum allowed size (1 MiB).".to_string(),
+            },
+        );
+    }
+    let line = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(_) => {
+            return write_rpc_response(
+                &mut stream,
+                &RpcResponse::Error {
+                    message: "RPC request must be valid UTF-8.".to_string(),
+                },
+            );
+        }
+    };
 
     let response = match serde_json::from_str::<RpcEnvelope>(line.trim()) {
         Ok(env) => {
             if let Some(ref expected) = expected_token {
                 let supplied = env.token.as_deref().unwrap_or("");
                 if !constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
+                    if let Some((ip, ref limiter)) = remote_auth
+                        && let Ok(mut l) = limiter.lock()
+                    {
+                        l.record_failure(ip);
+                    }
                     RpcResponse::Error {
                         message: "Unauthorized remote RPC password/token".to_string(),
                     }
                 } else {
+                    if let Some((ip, ref limiter)) = remote_auth
+                        && let Ok(mut l) = limiter.lock()
+                    {
+                        l.record_success(ip);
+                    }
                     dispatch_request(env.request, &rt)
                 }
             } else {
@@ -757,13 +872,7 @@ fn handle_stream<S: Read + Write>(
         },
     };
 
-    let mut payload = serde_json::to_string(&response).unwrap_or_else(|_| {
-        "{\"status\":\"error\",\"message\":\"Serialization failure\"}".to_string()
-    });
-    payload.push('\n');
-    stream.write_all(payload.as_bytes())?;
-    stream.flush()?;
-    Ok(())
+    write_rpc_response(&mut stream, &response)
 }
 
 fn merge_search_results(session: &mut SearchSession, incoming: Vec<SearchResult>) {
