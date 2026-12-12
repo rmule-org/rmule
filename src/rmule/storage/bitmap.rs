@@ -214,6 +214,35 @@ impl TransferBitmap {
         self.set_chunk_state(chunk_idx, RmdfChunkState::Missing);
     }
 
+    pub(crate) fn clip_to_file_len(&mut self, disk_len: u64) {
+        if disk_len >= self.file_size {
+            return;
+        }
+        if disk_len == 0 {
+            self.chunk_bits.fill(0);
+            self.block_bits.fill(0);
+            self.residual_spans.clear();
+            return;
+        }
+
+        self.subtract_residual_range(disk_len, u64::MAX);
+        let first_chunk = (disk_len / self.chunk_size) as usize;
+        for chunk in first_chunk..self.chunk_count {
+            for block in self.chunk_block_range(chunk) {
+                if self.is_block_done(block)
+                    && let Some((start, end)) = self.block_byte_range(block)
+                    && end > disk_len
+                {
+                    self.set_block_done(block, false);
+                    if start < disk_len {
+                        self.insert_residual_span(start, disk_len);
+                    }
+                }
+            }
+            self.refresh_chunk_state(chunk);
+        }
+    }
+
     pub fn completed_block_count(&self) -> usize {
         self.block_bits
             .iter()

@@ -40,12 +40,17 @@ impl PartStore {
         let part_path = temp_dir.join(snap.rmpart_file_name());
         let rmdl_path = temp_dir.join(snap.rmdl_file_name());
 
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&part_path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        let file = match options.open(&part_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let file = options.create_new(true).open(&part_path)?;
+                platform::sync_parent_dir(&part_path)?;
+                file
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         Ok(Self {
             part_path,
@@ -209,10 +214,10 @@ impl PartStore {
 
     /// Flushes all coalesced writes to `.rmpart` via positional I/O (does not fsync yet).
     pub fn flush_data_only(&mut self) -> RmdfResult<()> {
-        let pending = std::mem::take(&mut self.pending_writes);
-        self.pending_bytes = 0;
-        for (offset, buf) in pending {
-            platform::write_all_at(&self.file, offset, &buf)?;
+        while let Some((offset, buf)) = self.pending_writes.first_key_value() {
+            platform::write_all_at(&self.file, *offset, buf)?;
+            self.pending_bytes -= buf.len();
+            self.pending_writes.pop_first();
         }
         Ok(())
     }
@@ -256,36 +261,8 @@ impl PartStore {
             return Ok(false);
         }
 
-        let chunk_start = chunk_idx as u64 * snap.bitmap.chunk_size;
-        let chunk_end = (chunk_start + snap.bitmap.chunk_size).min(snap.file_size);
-        let chunk_len = (chunk_end - chunk_start) as usize;
-
-        let mut hasher = Md4::new();
         let mut buf = vec![0u8; 64 * 1024];
-        let mut pos = 0usize;
-        while pos < chunk_len {
-            let to_read = (chunk_len - pos).min(buf.len());
-            platform::read_exact_or_zero_at(
-                &self.file,
-                chunk_start + pos as u64,
-                &mut buf[..to_read],
-            )?;
-            hasher.update(&buf[..to_read]);
-            pos += to_read;
-        }
-        let actual = hasher.finalize();
-
-        let matches = if snap.bitmap.chunk_count == 1 && snap.file_size < snap.bitmap.chunk_size {
-            actual == snap.ed2k_md4
-        } else if let Some(&expected) = snap.ed2k_part_hashes.get(chunk_idx) {
-            actual == expected
-        } else if snap.bitmap.chunk_count == 1 && snap.file_size == snap.bitmap.chunk_size {
-            // Exact 9,728,000-byte eD2K files have root hash = MD4(MD4(chunk_0) || MD4(""))
-            let mut root = Md4::new();
-            root.update(&actual);
-            root.update(&crate::rmule::ed2k::md4_digest(&[]));
-            root.finalize() == snap.ed2k_md4
-        } else {
+        let Some(matches) = chunk_matches(&self.file, snap, chunk_idx, &mut buf)? else {
             return Ok(false);
         };
 
@@ -350,48 +327,21 @@ impl PartStore {
     /// whose bytes were already flushed to disk before an abrupt power loss.
     pub fn rescue_completed_chunks(&mut self, snap: &mut RmdlSnapshot) -> RmdfResult<usize> {
         self.flush_data_only()?;
-        let disk_len = self.file.metadata()?.len();
-        let mut rescued = 0usize;
+        recover_progress(Some(&self.file), snap)
+    }
 
-        for chunk_idx in 0..snap.bitmap.chunk_count {
-            if snap.bitmap.chunk_state(chunk_idx) == RmdfChunkState::Verified {
-                continue;
-            }
-            let chunk_start = chunk_idx as u64 * snap.bitmap.chunk_size;
-            let chunk_end = (chunk_start + snap.bitmap.chunk_size).min(snap.file_size);
-            if disk_len < chunk_end {
-                continue;
-            }
-            let expected = if snap.bitmap.chunk_count == 1 {
-                Some(snap.ed2k_md4)
-            } else {
-                snap.ed2k_part_hashes.get(chunk_idx).copied()
-            };
-            let Some(expected_md4) = expected else {
-                continue;
-            };
+    pub(crate) fn recover_snapshot(temp_dir: &Path, snap: &mut RmdlSnapshot) -> RmdfResult<()> {
+        match File::open(temp_dir.join(snap.rmpart_file_name())) {
+            Ok(file) => recover_progress(Some(&file), snap)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => recover_progress(None, snap)?,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(())
+    }
 
-            let chunk_len = (chunk_end - chunk_start) as usize;
-            let mut hasher = Md4::new();
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut pos = 0usize;
-            while pos < chunk_len {
-                let to_read = (chunk_len - pos).min(buf.len());
-                platform::read_exact_or_zero_at(
-                    &self.file,
-                    chunk_start + pos as u64,
-                    &mut buf[..to_read],
-                )?;
-                hasher.update(&buf[..to_read]);
-                pos += to_read;
-            }
-            if hasher.finalize() == expected_md4 {
-                snap.bitmap.mark_chunk_verified(chunk_idx);
-                rescued += 1;
-            }
-        }
-
-        Ok(rescued)
+    #[cfg(test)]
+    pub(super) fn replace_file_for_test(&mut self, file: File) {
+        self.file = file;
     }
 
     /// Atomically finalizes a completed download into `incoming_dir`:
@@ -447,6 +397,84 @@ impl PartStore {
         snap.status = DownloadStatus::Complete;
         Ok(target_path)
     }
+}
+
+fn recover_progress(file: Option<&File>, snap: &mut RmdlSnapshot) -> RmdfResult<usize> {
+    let disk_len = match file {
+        Some(file) => file.metadata()?.len(),
+        None => 0,
+    };
+    snap.bitmap.clip_to_file_len(disk_len);
+    let Some(file) = file else {
+        return Ok(0);
+    };
+    if snap.bitmap.chunk_count > 1
+        && !crate::rmule::ed2k::verify_ed2k_hashset(
+            snap.file_size,
+            &snap.ed2k_md4,
+            &snap.ed2k_part_hashes,
+        )
+    {
+        return Ok(0);
+    }
+
+    let mut rescued = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    for chunk in 0..snap.bitmap.chunk_count {
+        let end = (chunk as u64 * snap.bitmap.chunk_size)
+            .saturating_add(snap.bitmap.chunk_size)
+            .min(snap.file_size);
+        if end > disk_len {
+            break;
+        }
+        let state = snap.bitmap.chunk_state(chunk);
+        if state == RmdfChunkState::Verified {
+            continue;
+        }
+        match chunk_matches(file, snap, chunk, &mut buf)? {
+            Some(true) => {
+                snap.bitmap.mark_chunk_verified(chunk);
+                rescued += 1;
+            }
+            Some(false) if state == RmdfChunkState::Unverified => {
+                snap.bitmap.mark_chunk_corrupt(chunk);
+            }
+            _ => {}
+        }
+    }
+    Ok(rescued)
+}
+
+fn chunk_matches(
+    file: &File,
+    snap: &RmdlSnapshot,
+    chunk: usize,
+    buf: &mut [u8],
+) -> RmdfResult<Option<bool>> {
+    let start = chunk as u64 * snap.bitmap.chunk_size;
+    let end = start.saturating_add(snap.bitmap.chunk_size).min(snap.file_size);
+    let mut hasher = Md4::new();
+    let mut offset = start;
+    while offset < end {
+        let len = (end - offset).min(buf.len() as u64) as usize;
+        if platform::read_exact_or_zero_at(file, offset, &mut buf[..len])? != len {
+            return Ok(Some(false));
+        }
+        hasher.update(&buf[..len]);
+        offset += len as u64;
+    }
+    let actual = hasher.finalize();
+    if snap.bitmap.chunk_count == 1 {
+        if snap.file_size < snap.bitmap.chunk_size {
+            return Ok(Some(actual == snap.ed2k_md4));
+        }
+        // An exact chunk-size file has a trailing empty part in the eD2K root.
+        let mut root = Md4::new();
+        root.update(&actual);
+        root.update(&crate::rmule::ed2k::md4_digest(&[]));
+        return Ok(Some(root.finalize() == snap.ed2k_md4));
+    }
+    Ok(snap.ed2k_part_hashes.get(chunk).map(|expected| actual == *expected))
 }
 
 fn copy_file_atomic(src: &Path, dest: &Path) -> io::Result<()> {

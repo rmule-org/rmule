@@ -329,8 +329,18 @@ fn test_daemon_auto_resumes_active_rmdl_downloads_on_startup() {
         raw_tags: Vec::new(),
     };
 
-    let active_snap = make_snap("resume_me.bin", 0xAA, DownloadStatus::Downloading);
+    let mut active_snap = make_snap("resume_me.bin", 0xAA, DownloadStatus::Downloading);
+    active_snap.bitmap.mark_chunk_verified(0);
     let paused_snap = make_snap("stay_paused.bin", 0xBB, DownloadStatus::Paused);
+    let mut short_snap = make_snap("truncated.bin", 0xCC, DownloadStatus::Paused);
+    short_snap.bitmap.mark_chunk_verified(0);
+    let mut rescued_snap = make_snap("crash_tail.bin", 0xDD, DownloadStatus::Paused);
+    let payload = [0xA5; 8192];
+    rescued_snap.ed2k_md4 = crate::rmule::ed2k::md4_digest(&payload);
+    for (snap, bytes) in [(&short_snap, &payload[..4096]), (&rescued_snap, &payload[..])] {
+        std::fs::write(temp_dir.join(snap.rmpart_file_name()), bytes).expect("write part data");
+        save_rmdl_atomic(&temp_dir.join(snap.rmdl_file_name()), snap).expect("save rmdl");
+    }
     save_rmdl_atomic(&temp_dir.join(active_snap.rmdl_file_name()), &active_snap)
         .expect("save active rmdl");
     save_rmdl_atomic(&temp_dir.join(paused_snap.rmdl_file_name()), &paused_snap)
@@ -372,6 +382,15 @@ fn test_daemon_auto_resumes_active_rmdl_downloads_on_startup() {
                 .find(|d| d.file_name == "stay_paused.bin")
                 .expect("paused item");
             assert_eq!(p.status, DownloadStatus::Paused);
+            for (name, bytes, verified) in [
+                ("resume_me.bin", 0, 0),
+                ("truncated.bin", 4096, 0),
+                ("crash_tail.bin", 8192, 1),
+            ] {
+                let item = snapshot.downloads.iter().find(|d| d.file_name == name).unwrap();
+                assert_eq!(item.completed_bytes, bytes, "{name}");
+                assert_eq!(item.bitmap.as_ref().unwrap().verified_chunk_count(), verified, "{name}");
+            }
         }
         other => panic!("expected State, got {other:?}"),
     }
