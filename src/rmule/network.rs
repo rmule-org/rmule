@@ -1701,6 +1701,12 @@ impl SharedDownloadContext {
     }
 }
 
+/// Returns true iff `[start, end)` is non-empty and completely contained within
+/// one of the peer's currently requested `in_flight` block ranges.
+pub fn is_within_in_flight(start: u64, end: u64, in_flight: &[(usize, u64, u64)]) -> bool {
+    start < end && in_flight.iter().any(|&(_, s, e)| start >= s && end <= e)
+}
+
 /// Connects to a HighID eD2K peer and concurrently pulls unclaimed missing blocks into `shared`,
 /// invoking `store.maybe_flush_durable(&mut snap)` periodically (every 15s or per 9.28 MiB chunk)
 /// and enforcing `max_download_kbps` (0 = unlimited).
@@ -1906,7 +1912,11 @@ where
                                     let payload = &body[24..];
                                     let expected_len = end.saturating_sub(start) as usize;
                                     let write_len = payload.len().min(expected_len);
-                                    if write_len > 0 && start + write_len as u64 <= file_size {
+                                    let write_end = start.saturating_add(write_len as u64);
+                                    if write_len > 0
+                                        && write_end <= file_size
+                                        && is_within_in_flight(start, write_end, &in_flight)
+                                    {
                                         let mut ctx = shared.lock().unwrap();
                                         let SharedDownloadContext { store, snap, .. } = &mut *ctx;
                                         if let Err(crate::rmule::storage::rmdf::RmdfError::Io(e)) =
@@ -1949,7 +1959,11 @@ where
                                     let payload = &body[32..];
                                     let expected_len = end.saturating_sub(start) as usize;
                                     let write_len = payload.len().min(expected_len);
-                                    if write_len > 0 && start + write_len as u64 <= file_size {
+                                    let write_end = start.saturating_add(write_len as u64);
+                                    if write_len > 0
+                                        && write_end <= file_size
+                                        && is_within_in_flight(start, write_end, &in_flight)
+                                    {
                                         let mut ctx = shared.lock().unwrap();
                                         let SharedDownloadContext { store, snap, .. } = &mut *ctx;
                                         if let Err(crate::rmule::storage::rmdf::RmdfError::Io(e)) =
@@ -3325,5 +3339,17 @@ mod tests {
             ctrl.request_slot_with_priority("low-credit", 4, false, 1.0),
             UploadSlotDecision::Queued(2)
         );
+    }
+
+    #[test]
+    fn test_is_within_in_flight_rejects_unrequested_ranges() {
+        let in_flight = vec![(0, 0, 184_320), (1, 184_320, 368_640)];
+        assert!(is_within_in_flight(0, 10_240, &in_flight));
+        assert!(is_within_in_flight(184_320, 368_640, &in_flight));
+        // Empty, inverted, outside requested blocks, or straddling boundary must be rejected
+        assert!(!is_within_in_flight(0, 0, &in_flight));
+        assert!(!is_within_in_flight(100, 50, &in_flight));
+        assert!(!is_within_in_flight(368_640, 378_880, &in_flight));
+        assert!(!is_within_in_flight(180_000, 190_000, &in_flight));
     }
 }
