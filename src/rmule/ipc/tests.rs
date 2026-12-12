@@ -558,3 +558,31 @@ fn test_remote_rpc_rejects_oversized_line_and_locks_out_bruteforce() {
     local_client.call(RpcRequest::Shutdown).expect("shutdown");
     let _ = handle.join();
 }
+
+#[test]
+fn test_inbound_p2p_connection_cap_and_slot_release() {
+    use super::server;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_eq!(server::effective_inbound_p2p_limit(0), 64);
+    assert_eq!(server::effective_inbound_p2p_limit(12), 12);
+    assert_eq!(server::effective_inbound_p2p_limit(5000), 256);
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let g1 = server::try_acquire_conn_slot(&active, 2).expect("slot 1");
+    let g2 = server::try_acquire_conn_slot(&active, 2).expect("slot 2");
+    assert!(
+        server::try_acquire_conn_slot(&active, 2).is_none(),
+        "3rd connection must be rejected when cap is 2"
+    );
+    assert_eq!(active.load(Ordering::Acquire), 2);
+
+    drop(g1);
+    assert_eq!(active.load(Ordering::Acquire), 1);
+    let g3 = server::try_acquire_conn_slot(&active, 2).expect("slot freed after drop");
+    assert_eq!(active.load(Ordering::Acquire), 2);
+    drop(g2);
+    drop(g3);
+    assert_eq!(active.load(Ordering::Acquire), 0);
+}
