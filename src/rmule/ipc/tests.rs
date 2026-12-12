@@ -167,3 +167,102 @@ fn test_remote_tcp_rpc_auth_and_control() {
     }
     let _ = handle.join();
 }
+
+#[test]
+fn test_add_ed2k_link_auto_starts_download_and_respects_paused_config() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let config_dir = tmp.path().join("cfg");
+    let temp_dir = tmp.path().join("temp");
+    let incoming_dir = tmp.path().join("incoming");
+    let endpoint = tmp.path().join("rmuled_ed2k_test.sock");
+
+    let server = DaemonServer::new(endpoint.clone(), config_dir);
+    let handle = std::thread::spawn(move || {
+        let _ = server.run_forever();
+    });
+
+    let client = IpcClient::new(endpoint);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if client.call(RpcRequest::Ping).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Point daemon temp/incoming dirs to tempdir and remove default servers so test stays offline
+    let mut cfg = match client.call(RpcRequest::GetState).expect("state") {
+        RpcResponse::State { snapshot, .. } => {
+            for s in &snapshot.servers {
+                let _ = client.call(RpcRequest::RemoveServer { id: s.id });
+            }
+            snapshot.config
+        }
+        other => panic!("expected State, got {other:?}"),
+    };
+    cfg.temp_dir = temp_dir.display().to_string();
+    cfg.incoming_dir = incoming_dir.display().to_string();
+    cfg.add_downloads_paused = false;
+    cfg.new_downloads_auto_priority = true;
+    client
+        .call(RpcRequest::UpdateConfig { config: cfg.clone() })
+        .expect("update cfg");
+
+    // 1. Adding an ed2k link with add_downloads_paused=false starts the worker & creates .rmdl
+    let hash_hex = "0123456789ABCDEF0123456789ABCDEF";
+    let link1 = format!("ed2k://|file|auto_start.bin|4096|{hash_hex}|/");
+    match client
+        .call(RpcRequest::AddEd2kLinks { text: link1 })
+        .expect("add link1")
+    {
+        RpcResponse::State { snapshot, .. } => {
+            let dl = snapshot
+                .downloads
+                .iter()
+                .find(|d| d.file_name == "auto_start.bin")
+                .expect("download added");
+            assert_eq!(dl.priority, crate::rmule::model::Priority::Auto);
+            assert!(matches!(
+                dl.status,
+                DownloadStatus::Downloading | DownloadStatus::Waiting
+            ));
+        }
+        other => panic!("expected State, got {other:?}"),
+    }
+
+    let rmdl1 = temp_dir.join(format!("{hash_hex}.rmdl"));
+    let wait_rmdl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < wait_rmdl && !rmdl1.is_file() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        rmdl1.is_file(),
+        "download worker should have spawned and persisted {rmdl1:?}"
+    );
+
+    // 2. With add_downloads_paused=true, added link stays Paused and does not spawn a worker
+    cfg.add_downloads_paused = true;
+    client
+        .call(RpcRequest::UpdateConfig { config: cfg })
+        .expect("update paused cfg");
+    let hash2 = "FEDCBA9876543210FEDCBA9876543210";
+    let link2 = format!("ed2k://|file|paused_start.bin|4096|{hash2}|/");
+    match client
+        .call(RpcRequest::AddEd2kLinks { text: link2 })
+        .expect("add link2")
+    {
+        RpcResponse::State { snapshot, .. } => {
+            let dl = snapshot
+                .downloads
+                .iter()
+                .find(|d| d.file_name == "paused_start.bin")
+                .expect("paused download added");
+            assert_eq!(dl.status, DownloadStatus::Paused);
+        }
+        other => panic!("expected State, got {other:?}"),
+    }
+    assert!(!temp_dir.join(format!("{hash2}.rmdl")).exists());
+
+    let _ = client.call(RpcRequest::Shutdown);
+    let _ = handle.join();
+}
