@@ -2,6 +2,7 @@
 name = "rmule"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 repository = "https://github.com/rmule-org/rmule"
 description = "rMule: eD2K/Kademlia desktop client (GPUI Kit frontend + headless rmuled daemon) with aMule import"

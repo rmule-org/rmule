@@ -1,6 +1,6 @@
 # RMDF v1.2 (`.rmdl` / `.rmpart`) Storage Protocol Specification
 
-**RMDF (rMule Download Format) v1.2** is rMule's native, crash-safe transfer storage format designed to replace legacy aMule `001.part.met` / `001.part` files while remaining 100% lossless when migrating existing aMule downloads.
+**RMDF (rMule Download Format) v1.2** is rMule's native, crash-safe transfer storage format designed to replace legacy aMule `001.part.met` / `001.part` files while remaining lossless when migrating existing aMule downloads.
 
 ---
 
@@ -44,6 +44,8 @@ Once all chunks pass MD4 verification, `<MD4_HEX>.rmpart` is durably synced and 
 +---------------------------------------------------+
 ```
 
+All multi-byte integers are little-endian unless explicitly noted otherwise. Length-prefixed UTF-8 strings (`u16-str`) are encoded as `len: u16` followed by `len` UTF-8 bytes.
+
 ### 3.1 Fixed File Header (64 bytes)
 
 | Offset | Size | Type | Field | Description |
@@ -53,8 +55,8 @@ Once all chunks pass MD4 verification, `<MD4_HEX>.rmpart` is durably synced and 
 | `0x0A` | 2 | `u16` | `flags` | Bitmask: `0x01` prealloc, `0x02` has AICH, `0x04` has BLAKE3, `0x08` imported from aMule |
 | `0x0C` | 4 | `u32` | `chunk_size` | Default `9_728_000` bytes (9.28 MiB eD2K chunk) |
 | `0x10` | 4 | `u32` | `block_size` | Default `184_320` bytes (180 KiB eD2K block) |
-| `0x14` | 1 | `u8` | `status` | `0` Waiting, `1` Downloading, `2` Paused, `3` Stopped, `4` Completing, `5` Complete, `6` Error |
-| `0x15` | 1 | `u8` | `priority` | `0` Low, `1` Normal, `2` High, `3` Release, `4` Auto |
+| `0x14` | 1 | `u8` | `status` | `0` Waiting, `1` Downloading, `2` Paused, `3` Stopped, `5` Completing, `6` Complete, `7` Error (`4` reserved/unused) |
+| `0x15` | 1 | `u8` | `priority` | `0` Auto, `1` Low, `2` Normal, `3` High, `4` Release |
 | `0x16` | 2 | `u16` | `category` | Download category ID (`0` = Uncategorized) |
 | `0x18` | 8 | `u64` | `file_size` | Exact target file size in bytes |
 | `0x20` | 16 | `[u8; 16]` | `ed2k_md4` | eD2K MD4 root hash |
@@ -73,15 +75,15 @@ Once all chunks pass MD4 verification, `<MD4_HEX>.rmpart` is durably synced and 
 | `0x10` | 4 | `u32` | `length` | Byte length of section payload |
 | `0x14` | 4 | `u32` | `crc32c` | CRC32C of the section payload bytes |
 
-### 3.3 Section Types
+### 3.3 Section Payloads
 
-| Type ID | Name | Required | Contents |
+| Type ID | Name | Required | Exact Binary Layout |
 | :--- | :--- | :--- | :--- |
-| `0x0001` | `STATIC_META` | Yes | Timestamps (`created_at`, `updated_at`, `last_seen_complete`), `transferred_bytes`, UTF-8 `file_name`, `target_dir`, `file_type`, optional legacy `part_file_alias`, and preserved key-value tags. |
-| `0x0002` | `HASH_TABLE` | Yes | Optional AICH Base32 root hash, optional 32-byte BLAKE3 root, `ed2k_part_hashes` (`N × 16` bytes), and optional `blake3_chunk_hashes` (`M × 32` bytes). |
-| `0x0003` | `PROGRESS_BITMAP` | Yes | `chunk_count` (`u32`), `block_count` (`u32`), packed 2-bit chunk state array (`0` Missing, `1` Partial, `2` Unverified, `3` Verified), and packed 1-bit completed block bitmap. |
-| `0x0004` | `RESIDUAL_SPANS` | No | Optional sorted list of `(start: u64, end: u64)` byte ranges for sub-block progress (ensures 100% lossless round-trip of non-180-KiB-aligned aMule `.part.met` gaps). |
-| `0x0005` | `PEER_CACHE` | No | Optional cached peer endpoints (`ip: u32`, `port: u16`, `flags: u16`, `last_seen: u32`) for faster resume. |
+| `0x0001` | `STATIC_META` | Yes | `created_at: u32`, `updated_at: u32`, `last_seen_complete: u32`, `transferred_bytes: u64`, `verified_bytes: u64`, `file_name: u16-str`, `target_dir: u16-str`, `file_type: u16-str`, `part_file_alias: u16-str`, `aich_hash: u16-str`, `has_blake3_root: u8` (if `1`, followed by `[u8; 32]`), `raw_tag_count: u16`, followed by `raw_tag_count × (key: u16-str, value: u16-str)`. |
+| `0x0002` | `HASH_TABLE` | Yes | `ed2k_part_count: u32`, `ed2k_part_count × [u8; 16]` (MD4 part hashes), `blake3_chunk_count: u32`, `blake3_chunk_count × [u8; 32]` (optional BLAKE3 chunk hashes). |
+| `0x0003` | `PROGRESS_BITMAP` | Yes | `chunk_count: u32`, `chunk_bits: [u8; ceil(chunk_count * 2 / 8)]` (2-bit states: `0` Missing, `1` Partial, `2` Unverified, `3` Verified), `block_count: u32`, `block_bits: [u8; ceil(block_count / 8)]` (1-bit completed block bitmap). |
+| `0x0004` | `RESIDUAL_SPANS` | No | `count: u32`, followed by `count × (start: u64, len: u64)` sorted byte spans for sub-block progress (preserves non-180-KiB-aligned aMule `.part.met` gaps). |
+| `0x0005` | `PEER_CACHE` | No | `count: u16`, followed by `count × (ip: [u8; 4] network byte order, port: u16, flags: u16, last_seen: u32)`. |
 
 ### 3.4 Whole-File Footer (4 bytes)
 
