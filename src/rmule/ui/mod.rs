@@ -176,6 +176,7 @@ pub struct RMuleApp {
     pub temp_free_bytes: Option<u64>,
     pub active_search_id: Option<u64>,
     pub live_poll_active: bool,
+    pub poll_gen: u64,
     pub last_state_rev: u64,
     pub search_results: Vec<SearchResult>,
     pub detected_amule_dirs: Vec<PathBuf>,
@@ -430,6 +431,7 @@ impl RMuleApp {
             temp_free_bytes: None,
             active_search_id: None,
             live_poll_active: false,
+            poll_gen: 0,
             last_state_rev: 0,
             search_results: Vec::new(),
             detected_amule_dirs: detected.clone(),
@@ -628,13 +630,13 @@ impl RMuleApp {
             return;
         }
         self.live_poll_active = true;
+        let my_gen = self.poll_gen;
         let ipc = self.ipc.clone();
         let initial_rev = self.last_state_rev;
         cx.spawn_in(window, async move |this, cx| {
-            let mut fast_mode = true;
+            let mut delay_ms: u64 = 400;
             let mut known_rev = initial_rev;
             loop {
-                let delay_ms = if fast_mode { 400 } else { 1200 };
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(delay_ms))
                     .await;
@@ -649,49 +651,68 @@ impl RMuleApp {
 
                 let mut keep_going = false;
                 let updated = this.update_in(cx, |app, window, cx| {
+                    // Stop immediately if the user switched daemons
+                    if app.poll_gen != my_gen || app.daemon_pid.is_none() {
+                        return;
+                    }
+                    keep_going = true;
                     match res {
                         Ok(RpcResponse::Unchanged { state_rev }) => {
                             known_rev = state_rev;
                             let is_fast = app.search_sessions.iter().any(|s| s.in_progress)
                                 || app.ed2k_state == ConnectionState::Connecting
                                 || app.kad_state == ConnectionState::Connecting;
-                            fast_mode = is_fast;
-                            keep_going = is_fast
-                                || app
-                                    .downloads
-                                    .iter()
-                                    .any(|d| d.status == DownloadStatus::Downloading)
+                            let is_active = app
+                                .downloads
+                                .iter()
+                                .any(|d| d.status == DownloadStatus::Downloading)
                                 || !app.uploads.is_empty()
                                 || app.active_tab == NavTab::Statistics;
+                            delay_ms = if is_fast {
+                                400
+                            } else if is_active {
+                                1200
+                            } else {
+                                3000
+                            };
                         }
                         Ok(RpcResponse::State { snapshot, .. }) => {
                             known_rev = snapshot.state_rev;
                             let is_fast = snapshot.searches.iter().any(|s| s.in_progress)
                                 || snapshot.ed2k_state == ConnectionState::Connecting
                                 || snapshot.kad_state == ConnectionState::Connecting;
-                            fast_mode = is_fast;
-                            let active = is_fast
-                                || snapshot
-                                    .downloads
-                                    .iter()
-                                    .any(|d| d.status == DownloadStatus::Downloading)
+                            let is_active = snapshot
+                                .downloads
+                                .iter()
+                                .any(|d| d.status == DownloadStatus::Downloading)
                                 || !snapshot.uploads.is_empty()
                                 || app.active_tab == NavTab::Statistics;
+                            delay_ms = if is_fast {
+                                400
+                            } else if is_active {
+                                1200
+                            } else {
+                                3000
+                            };
 
                             app.apply_daemon_snapshot(*snapshot, window, cx);
                             cx.notify();
-                            keep_going = active;
                         }
-                        _ => {}
-                    }
-                    if !keep_going {
-                        app.live_poll_active = false;
+                        _ => {
+                            // Transient RPC error: back off instead of permanently stopping poll
+                            delay_ms = 3000;
+                        }
                     }
                 });
                 if updated.is_err() || !keep_going {
                     break;
                 }
             }
+            let _ = this.update(cx, |app, _| {
+                if app.poll_gen == my_gen {
+                    app.live_poll_active = false;
+                }
+            });
         })
         .detach();
     }
@@ -1040,6 +1061,9 @@ impl RMuleApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.poll_gen = self.poll_gen.wrapping_add(1);
+        self.live_poll_active = false;
+        self.last_state_rev = 0;
         self.ipc = new_ipc.clone();
         self.daemon_pid = None;
         let label = new_ipc.target_label();
@@ -1594,8 +1618,45 @@ impl RMuleApp {
             multiple: true,
             prompt: Some("Select Local File(s) to Hash (MD4/eD2K) and Share in rMule".into()),
         });
+        let ipc = self.ipc.clone();
+        let has_daemon = self.daemon_pid.is_some();
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
+                if has_daemon {
+                    for path in paths {
+                        let ipc_step = ipc.clone();
+                        let path_str = path.display().to_string();
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                ipc_step.call(RpcRequest::AddLocalSharedFile { path: path_str })
+                            })
+                            .await;
+                        let _ = this.update_in(cx, |app, window, cx| match res {
+                            Ok(RpcResponse::State {
+                                message,
+                                is_error,
+                                snapshot,
+                            }) => {
+                                app.apply_daemon_snapshot(*snapshot, window, cx);
+                                if let Some(msg) = message {
+                                    app.set_banner(msg, is_error);
+                                }
+                                cx.notify();
+                            }
+                            Ok(RpcResponse::Error { message }) => {
+                                app.set_banner(message, true);
+                                cx.notify();
+                            }
+                            Err(e) => {
+                                app.set_banner(format!("IPC error: {e}"), true);
+                                cx.notify();
+                            }
+                            _ => {}
+                        });
+                    }
+                    return;
+                }
                 for path in paths {
                     let path_clone = path.clone();
                     let hashed = cx
