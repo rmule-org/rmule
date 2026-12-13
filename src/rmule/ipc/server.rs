@@ -369,22 +369,13 @@ impl DaemonState {
                 return true;
             }
             let file_name = format!("{}.rmdl", encode_hex_upper(&dl.file_hash));
-            let default_path = temp_dir.join(&file_name);
-            let paths = std::iter::once(default_path.as_path()).chain(
-                dl.source_met_path.as_deref().filter(|path| {
-                    dl.is_native_rmdl
-                        && path.file_name().is_some_and(|name| name == file_name.as_str())
-                        && *path != default_path
-                }),
-            );
-            for path in paths {
-                match fs::remove_file(path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                    Err(err) => {
-                        errors.push(format!("{}: {err}", path.display()));
-                        return true;
-                    }
+            let path = temp_dir.join(file_name);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    errors.push(format!("{}: {err}", path.display()));
+                    return true;
                 }
             }
             cleared += 1;

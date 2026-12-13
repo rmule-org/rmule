@@ -1109,7 +1109,7 @@ fn test_clear_completed_removes_snapshot_without_removing_payload() {
     assert!(!state.save_all_rmdl().1);
     let mut state = super::server::DaemonState::new(config_dir.clone());
     assert_eq!(state.downloads.len(), 1);
-    let payload = dir.path().join("completed.bin");
+    let payload = dir.path().join(format!("{}.rmdl", crate::rmule::model::encode_hex_upper(&state.downloads[0].file_hash)));
     std::fs::write(&payload, b"complete").unwrap();
     state.downloads[0].source_met_path = Some(payload.clone());
     assert_eq!(state.clear_completed_downloads(), (1, Vec::new()));
