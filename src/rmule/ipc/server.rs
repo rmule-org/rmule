@@ -1522,6 +1522,9 @@ fn spawn_live_ed2k_session(
 fn connect_single_server(id: u64, rt: &Arc<DaemonRuntime>) -> Option<(bool, String)> {
     let target = {
         let mut st = rt.state.lock().unwrap();
+        if !st.config.connect_ed2k {
+            return Some((false, "The eD2K server network is disabled.".to_string()));
+        }
         let user_hash = st.identity.as_ref().map(|i| i.user_hash);
         let proxy = network::Socks5Config::from_rmule_config(&st.config);
         let found = st.servers.iter().find(|s| s.id == id).map(|s| {
@@ -1638,6 +1641,9 @@ fn connect_single_server(id: u64, rt: &Arc<DaemonRuntime>) -> Option<(bool, Stri
 }
 
 pub(crate) fn ensure_server_connected_for_work(rt: &Arc<DaemonRuntime>) -> bool {
+    if !rt.state.lock().unwrap().config.connect_ed2k {
+        return false;
+    }
     if rt
         .server_tx
         .lock()
@@ -1677,6 +1683,16 @@ pub(crate) fn ensure_server_connected_for_work(rt: &Arc<DaemonRuntime>) -> bool 
         }
     }
     false
+}
+
+pub(super) fn source_discovery_servers(state: &DaemonState) -> Vec<(Ipv4Addr, u16)> {
+    if !state.config.connect_ed2k {
+        return Vec::new();
+    }
+    state.servers.iter()
+        .filter(|server| !state.is_server_ip_blocked(server.ip))
+        .map(|server| (server.ip, server.port))
+        .collect()
 }
 
 fn same_volume(a: &Path, b: &Path) -> bool {
@@ -2013,7 +2029,6 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
             rmdf_flush_secs,
             rmdf_coalesce_bytes,
             proxy,
-            servers,
         ) = {
             let st = rt.state.lock().unwrap();
             let Some(dl) = st.downloads.iter().find(|d| d.id == download_id) else {
@@ -2023,7 +2038,6 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                 return;
             }
             let snap = RmdlSnapshot::from_download_item(dl, false);
-            let srvs: Vec<(Ipv4Addr, u16)> = st.servers.iter().map(|s| (s.ip, s.port)).collect();
             (
                 snap,
                 PathBuf::from(&st.config.temp_dir),
@@ -2036,7 +2050,6 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                 st.config.rmdf_flush_interval_secs.clamp(2, 300),
                 (st.config.rmdf_coalesce_kb.clamp(64, 8192) as usize) * 1024,
                 network::Socks5Config::from_rmule_config(&st.config),
-                srvs,
             )
         };
 
@@ -2102,8 +2115,8 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
             let cur_servers: Vec<(Ipv4Addr, u16)> = rt
                 .state
                 .lock()
-                .map(|s| s.servers.iter().map(|srv| (srv.ip, srv.port)).collect())
-                .unwrap_or_else(|_| servers.clone());
+                .map(|s| source_discovery_servers(&s))
+                .unwrap_or_default();
 
             // 1. Discover HighID peer sources (connected TCP server OP_GETSOURCES + UDP OP_GLOBGETSOURCES)
             let mut peers: Vec<(Ipv4Addr, u16, &'static str)> = Vec::new();
