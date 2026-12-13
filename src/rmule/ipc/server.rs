@@ -443,6 +443,41 @@ impl DaemonState {
         }
     }
 
+    pub(super) fn publishable_shared_files(&self) -> Vec<SharedFile> {
+        self.shared_files.iter()
+            .filter(|file| file.file_path.as_ref().is_some_and(|path| path.is_file()))
+            .take(200)
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn register_completed_share(&mut self, snap: &RmdlSnapshot, path: PathBuf) {
+        if let Some(file) = self.shared_files.iter_mut().find(|f| f.file_hash == snap.ed2k_md4) {
+            file.file_path = Some(path);
+            file.file_name = snap.file_name.clone();
+            file.file_size = snap.file_size;
+            file.part_hashes.clone_from(&snap.ed2k_part_hashes);
+            file.aich_hash.clone_from(&snap.aich_hash);
+            return;
+        }
+        let id = self.alloc_id();
+        self.shared_files.push(SharedFile {
+            id,
+            file_name: snap.file_name.clone(),
+            file_path: Some(path),
+            file_hash: snap.ed2k_md4,
+            part_hashes: snap.ed2k_part_hashes.clone(),
+            aich_hash: snap.aich_hash.clone(),
+            file_size: snap.file_size,
+            file_type: infer_file_type(&snap.file_name),
+            priority: Priority::Auto,
+            requests: 0,
+            accepted_requests: 0,
+            transferred_total: 0,
+            last_modified: chrono::Utc::now().timestamp() as u32,
+        });
+    }
+
     pub fn is_peer_ip_blocked(&self, ip: Ipv4Addr) -> bool {
         self.config.ip_filter_enabled
             && is_ip_blocked(&self.ip_filter_rules, ip, self.config.ip_filter_level)
@@ -1612,11 +1647,12 @@ fn connect_single_server(id: u64, rt: &Arc<DaemonRuntime>) -> Option<(bool, Stri
             st.push_log(LogLevel::Success, "eD2K", res.message.clone());
 
             if let Some(stream) = live_stream {
-                if !st.shared_files.is_empty()
+                let files = st.publishable_shared_files();
+                if !files.is_empty()
                     && let Ok(mut tx) = stream.try_clone()
                 {
                     let offer = network::build_offer_files_packet(
-                        &st.shared_files,
+                        &files,
                         cid,
                         st.config.tcp_port,
                         res.tcp_flags,
@@ -2511,24 +2547,7 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                                 dl.bitmap = Some(snap.bitmap.clone());
                                 dl.source_met_path = Some(final_path.clone());
                             }
-                            if !st.shared_files.iter().any(|sf| sf.file_hash == file_hash) {
-                                let sid = st.alloc_id();
-                                st.shared_files.push(SharedFile {
-                                    id: sid,
-                                    file_name: file_name.clone(),
-                                    file_path: Some(final_path.clone()),
-                                    file_hash,
-                                    part_hashes: snap.ed2k_part_hashes.clone(),
-                                    aich_hash: None,
-                                    file_size,
-                                    file_type: infer_file_type(&file_name),
-                                    priority: Priority::Auto,
-                                    requests: 0,
-                                    accepted_requests: 0,
-                                    transferred_total: 0,
-                                    last_modified: chrono::Utc::now().timestamp() as u32,
-                                });
-                            }
+                            st.register_completed_share(&snap, final_path.clone());
                             st.push_log(
                                 LogLevel::Success,
                                 "Download",
