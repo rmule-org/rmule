@@ -45,7 +45,7 @@ impl RMuleApp {
             ("nodes.dat", "导入 Kademlia (Kad) 路由表节点（兼容 v0/v1/v2/v3）", "Networks -> Kad", "Binary Kad"),
             ("clients.met", "导入历史 Peer 积分数据库（上传/下载累计、积分倍率、公钥）", "Networks -> Credits", "Binary 0x11/0x12"),
             ("preferences.dat / cryptkey.dat", "导入永久 UserHash 与 RSA-384 安全身份密钥", "Networks -> Credits", "Binary / DER"),
-            ("cancelled.met", "导入历史取消文件 MD4 记录（防误重下）", "Transfers", "Binary 0x21/0x22"),
+            ("canceled.met", "导入历史取消文件 MD4 记录（防误重下）", "Transfers", "Binary 0x21"),
             ("emfriends.met", "导入好友列表、UserHash 与最后在线地址", "Friends", "Binary 0x0E"),
             ("shareddir.dat / addresses.dat", "导入共享目录与 server.met 更新源 URL", "Shared / Networks", "Text"),
             ("ipfilter.dat", "导入 IP 过滤/屏蔽区间规则（支持实时 IP 校验）", "Networks -> IPFilter", "Text"),

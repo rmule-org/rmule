@@ -160,7 +160,7 @@ impl RMuleApp {
             .size_full()
             .p_4()
             .gap_3()
-            // Category filter pills + cancelled.met indicator
+            // Category filter pills + canceled.met indicator
             .child(
                 h_flex()
                     .w_full()

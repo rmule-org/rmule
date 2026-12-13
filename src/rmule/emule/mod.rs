@@ -70,7 +70,6 @@ pub fn import_emule_directory(dir: &Path, next_id: u64) -> ImportedEmuleData {
         return data;
     }
 
-    // Note: amule.conf is intentionally not imported; rMule uses native rmule.toml.
     // 1. server.met (with server.met.old fallback) & staticservers.dat
     let server_met_path = dir.join("server.met");
     let server_met_old = dir.join("server.met.old");
@@ -214,16 +213,10 @@ pub fn import_emule_directory(dir: &Path, next_id: u64) -> ImportedEmuleData {
             .push("addresses.dat".to_string());
     }
 
-    // 8. ipfilter.dat & ipfilter_static.dat
-    for fname in ["ipfilter.dat", "ipfilter_static.dat"] {
-        let p = dir.join(fname);
-        if p.is_file()
-            && let Ok(content) = fs::read_to_string(&p)
-        {
-            let rules = config::parse_ipfilter_dat(&content);
-            data.report.ip_filter_rules_imported += rules.len();
-            data.ip_filter_rules.extend(rules);
-            data.report.files_processed.push(fname.to_string());
+    for name in ["ipfilter.dat", "ipfilter_static.dat"] {
+        let path = dir.join(name);
+        if path.is_file() {
+            import_ipfilter(&path, name, &mut data);
         }
     }
 
@@ -273,27 +266,10 @@ pub fn import_emule_directory(dir: &Path, next_id: u64) -> ImportedEmuleData {
         }
     }
 
-    // 8d. cancelled.met (previously cancelled hashes)
-    let cancelled_path = dir.join("cancelled.met");
-    if cancelled_path.is_file() {
-        match fs::read(&cancelled_path) {
-            Ok(bytes) => match cancelled_met::parse_cancelled_met(&bytes) {
-                Ok(hashes) => {
-                    data.report.cancelled_imported += hashes.len();
-                    data.cancelled_hashes.extend(hashes);
-                    data.report
-                        .files_processed
-                        .push("cancelled.met".to_string());
-                }
-                Err(e) => data
-                    .report
-                    .warnings
-                    .push(format!("Failed to parse cancelled.met: {e}")),
-            },
-            Err(e) => data
-                .report
-                .warnings
-                .push(format!("Failed to read cancelled.met: {e}")),
+    for name in ["canceled.met", "cancelled.met"] {
+        let path = dir.join(name);
+        if path.is_file() && import_cancelled_hashes(&path, name, &mut data) {
+            break;
         }
     }
 
@@ -324,11 +300,10 @@ pub fn import_emule_directory(dir: &Path, next_id: u64) -> ImportedEmuleData {
 
     // 9. Temp/*.part.met (with .part.met.bak fallback)
     let mut temp_dirs = vec![dir.join("Temp"), dir.to_path_buf()];
-    if let Some(ref cfg) = data.config {
-        let configured_temp = PathBuf::from(&cfg.temp_dir);
-        if configured_temp.is_dir() && !temp_dirs.contains(&configured_temp) {
-            temp_dirs.push(configured_temp);
-        }
+    if let Some(configured_temp) = legacy_temp_dir(dir)
+        && !temp_dirs.contains(&configured_temp)
+    {
+        temp_dirs.push(configured_temp);
     }
 
     let mut seen_hashes = std::collections::HashSet::new();
@@ -394,6 +369,66 @@ pub fn import_emule_directory(dir: &Path, next_id: u64) -> ImportedEmuleData {
     data
 }
 
+fn legacy_temp_dir(profile: &Path) -> Option<PathBuf> {
+    let text = fs::read_to_string(profile.join("amule.conf")).ok()?;
+    let mut emule_section = false;
+    let mut temp_dir = None;
+    for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            emule_section = section == "eMule";
+        } else if emule_section
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "TempDir"
+        {
+            let value = value.trim();
+            temp_dir = (!value.is_empty()).then(|| profile.join(value));
+        }
+    }
+    temp_dir
+}
+
+fn import_cancelled_hashes(path: &Path, name: &str, data: &mut ImportedEmuleData) -> bool {
+    let result = fs::read(path)
+        .map_err(tag::MetError::from)
+        .and_then(|bytes| cancelled_met::parse_cancelled_met(&bytes, name == "cancelled.met"));
+    match result {
+        Ok(hashes) => {
+            data.report.cancelled_imported += hashes.len();
+            data.cancelled_hashes.extend(hashes);
+            data.report.files_processed.push(name.to_owned());
+            true
+        }
+        Err(e) => {
+            data.report.warnings.push(format!("Failed to import {name}: {e}"));
+            false
+        }
+    }
+}
+
+fn import_ipfilter(path: &Path, name: &str, data: &mut ImportedEmuleData) {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            data.report.warnings.push(format!("Failed to read {name}: {e}"));
+            return;
+        }
+    };
+    let text = match bytes.as_slice() {
+        [0xFF, 0xFE, rest @ ..] => String::from_utf16_lossy(
+            &rest.as_chunks::<2>().0.iter().copied().map(u16::from_le_bytes).collect::<Vec<_>>(),
+        ),
+        [0xFE, 0xFF, rest @ ..] => String::from_utf16_lossy(
+            &rest.as_chunks::<2>().0.iter().copied().map(u16::from_be_bytes).collect::<Vec<_>>(),
+        ),
+        _ => String::from_utf8(bytes)
+            .unwrap_or_else(|err| err.into_bytes().into_iter().map(char::from).collect()),
+    };
+    let rules = config::parse_ipfilter_dat(text.trim_start_matches('\u{feff}'));
+    data.report.ip_filter_rules_imported += rules.len();
+    data.ip_filter_rules.extend(rules);
+    data.report.files_processed.push(name.to_owned());
+}
+
 /// Imports a single aMule/eMule file (`server.met`, `known.met`, `*.part.met`,
 /// `nodes.dat`, `emfriends.met`, `shareddir.dat`, `addresses.dat`, `ipfilter.dat`, or `ed2k://` list).
 pub fn import_single_file(path: &Path, next_id: u64) -> ImportedEmuleData {
@@ -446,18 +481,8 @@ pub fn import_single_file(path: &Path, next_id: u64) -> ImportedEmuleData {
         return data;
     }
 
-    if fname == "cancelled.met" {
-        match fs::read(path) {
-            Ok(bytes) => match cancelled_met::parse_cancelled_met(&bytes) {
-                Ok(hashes) => {
-                    data.report.cancelled_imported = hashes.len();
-                    data.cancelled_hashes = hashes;
-                    data.report.files_processed.push(fname);
-                }
-                Err(e) => data.report.warnings.push(format!("Failed to parse {fname}: {e}")),
-            },
-            Err(e) => data.report.warnings.push(format!("Read error: {e}")),
-        }
+    if matches!(fname.as_str(), "canceled.met" | "cancelled.met") {
+        import_cancelled_hashes(path, &fname, &mut data);
         return data;
     }
 
@@ -622,12 +647,7 @@ pub fn import_single_file(path: &Path, next_id: u64) -> ImportedEmuleData {
     }
 
     if fname.contains("ipfilter") {
-        if let Ok(text) = fs::read_to_string(path) {
-            let rules = config::parse_ipfilter_dat(&text);
-            data.report.ip_filter_rules_imported = rules.len();
-            data.ip_filter_rules = rules;
-            data.report.files_processed.push(fname);
-        }
+        import_ipfilter(path, &fname, &mut data);
         return data;
     }
 
@@ -1170,13 +1190,13 @@ pub fn generate_sample_emule_dir(dir: &Path) -> io::Result<()> {
             .map_err(|e| io::Error::other(e.to_string()))?,
     )?;
 
-    // cancelled.met (previously cancelled hashes)
+    // canceled.met (previously cancelled hashes)
     let sample_cancelled = vec![
         ed2k::md4_digest(b"old-corrupt-release-2024.iso"),
         ed2k::md4_digest(b"duplicate-archive.rar"),
     ];
     fs::write(
-        dir.join("cancelled.met"),
+        dir.join("canceled.met"),
         cancelled_met::write_cancelled_met(&sample_cancelled)
             .map_err(|e| io::Error::other(e.to_string()))?,
     )?;

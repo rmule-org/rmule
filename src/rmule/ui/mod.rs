@@ -1178,10 +1178,10 @@ impl RMuleApp {
         }
         self.categories.sort_by_key(|c| c.id);
 
-        let mut existing_srv: HashSet<(Ipv4Addr, u16)> =
-            self.servers.iter().map(|s| (s.ip, s.port)).collect();
+        let mut existing_srv: HashSet<_> =
+            self.servers.iter().map(|s| s.address().to_ascii_lowercase()).collect();
         for mut srv in data.servers {
-            if existing_srv.insert((srv.ip, srv.port)) {
+            if existing_srv.insert(srv.address().to_ascii_lowercase()) {
                 srv.id = self.alloc_id();
                 self.servers.push(srv);
             }
@@ -1240,10 +1240,9 @@ impl RMuleApp {
             }
         }
 
-        let mut existing_friends: HashSet<[u8; 16]> =
-            self.friends.iter().map(|f| f.user_hash).collect();
+        let mut existing_friends: HashSet<_> = self.friends.iter().map(FriendEntry::identity).collect();
         for mut fr in data.friends {
-            if existing_friends.insert(fr.user_hash) {
+            if existing_friends.insert(fr.identity()) {
                 fr.id = self.alloc_id();
                 self.friends.push(fr);
             }
