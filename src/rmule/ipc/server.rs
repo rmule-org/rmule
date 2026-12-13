@@ -417,12 +417,8 @@ impl DaemonState {
                     snap.ed2k_part_hashes = existing.ed2k_part_hashes;
                 }
             }
-            match save_rmdl_atomic(&dest, &snap) {
+            match persist_download_snapshot(&temp_dir, dl, &mut snap) {
                 Ok(()) => {
-                    dl.is_native_rmdl = true;
-                    dl.part_file_name = Some(snap.rmpart_file_name());
-                    dl.source_met_path = Some(dest);
-                    dl.bitmap = Some(snap.bitmap);
                     saved += 1;
                 }
                 Err(e) => errors.push(format!("{}: {e}", dl.file_name)),
@@ -444,6 +440,41 @@ impl DaemonState {
             self.push_log(LogLevel::Warning, "RMDF", msg.clone());
             (msg, true)
         }
+    }
+
+    pub(super) fn publishable_shared_files(&self) -> Vec<SharedFile> {
+        self.shared_files.iter()
+            .filter(|file| file.file_path.as_ref().is_some_and(|path| path.is_file()))
+            .take(200)
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn register_completed_share(&mut self, snap: &RmdlSnapshot, path: PathBuf) {
+        if let Some(file) = self.shared_files.iter_mut().find(|f| f.file_hash == snap.ed2k_md4) {
+            file.file_path = Some(path);
+            file.file_name = snap.file_name.clone();
+            file.file_size = snap.file_size;
+            file.part_hashes.clone_from(&snap.ed2k_part_hashes);
+            file.aich_hash.clone_from(&snap.aich_hash);
+            return;
+        }
+        let id = self.alloc_id();
+        self.shared_files.push(SharedFile {
+            id,
+            file_name: snap.file_name.clone(),
+            file_path: Some(path),
+            file_hash: snap.ed2k_md4,
+            part_hashes: snap.ed2k_part_hashes.clone(),
+            aich_hash: snap.aich_hash.clone(),
+            file_size: snap.file_size,
+            file_type: infer_file_type(&snap.file_name),
+            priority: Priority::Auto,
+            requests: 0,
+            accepted_requests: 0,
+            transferred_total: 0,
+            last_modified: chrono::Utc::now().timestamp() as u32,
+        });
     }
 
     pub(super) fn apply_discovered_sources(
@@ -660,6 +691,7 @@ pub struct DaemonRuntime {
     pub download_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub download_locks: Arc<Mutex<HashMap<u64, Arc<Mutex<()>>>>>,
     pub found_sources: Arc<Mutex<HashMap<[u8; 16], Vec<(Ipv4Addr, u16)>>>>,
+    pub(crate) download_rate_limiter: network::DownloadRateLimiter,
     pub upload_ctrl: Arc<network::UploadController>,
     pub server_connect_lock: Mutex<()>,
 }
@@ -685,6 +717,7 @@ impl DaemonServer {
                 download_cancels: Arc::new(Mutex::new(HashMap::new())),
                 download_locks: Arc::new(Mutex::new(HashMap::new())),
                 found_sources: Arc::new(Mutex::new(HashMap::new())),
+                download_rate_limiter: network::DownloadRateLimiter::default(),
                 upload_ctrl: Arc::new(network::UploadController::new(
                     network::DEFAULT_UPLOAD_SLOTS,
                 )),
@@ -1643,11 +1676,12 @@ fn connect_single_server(id: u64, rt: &Arc<DaemonRuntime>) -> Option<(bool, Stri
             st.push_log(LogLevel::Success, "eD2K", res.message.clone());
 
             if let Some(stream) = live_stream {
-                if !st.shared_files.is_empty()
+                let files = st.publishable_shared_files();
+                if !files.is_empty()
                     && let Ok(mut tx) = stream.try_clone()
                 {
                     let offer = network::build_offer_files_packet(
-                        &st.shared_files,
+                        &files,
                         cid,
                         st.config.tcp_port,
                         res.tcp_flags,
@@ -1850,6 +1884,7 @@ fn spawn_stats_sampler(rt: Arc<DaemonRuntime>) {
                     .map(|d| d.sources_active)
                     .sum::<u32>()
                     .saturating_add(st.uploads.len() as u32);
+                st.touch();
                 st.stat_history.push(StatSample {
                     dl_bps,
                     ul_bps,
@@ -2030,6 +2065,25 @@ fn get_download_worker_lock(rt: &DaemonRuntime, download_id: u64) -> Arc<Mutex<(
         .clone()
 }
 
+fn persist_download_snapshot(
+    temp_dir: &Path,
+    dl: &mut DownloadItem,
+    snap: &mut RmdlSnapshot,
+) -> crate::rmule::storage::rmdf::RmdfResult<()> {
+    if !dl.is_native_rmdl && let Some(path) = dl.source_met_path.as_deref() {
+        PartStore::migrate_legacy_part(temp_dir, path, snap)?;
+    }
+    let dest = temp_dir.join(snap.rmdl_file_name());
+    save_rmdl_atomic(&dest, snap)?;
+    dl.is_native_rmdl = true;
+    dl.part_file_name = Some(snap.rmpart_file_name());
+    dl.source_met_path = Some(dest);
+    dl.completed_bytes = snap.bitmap.completed_bytes();
+    dl.gaps = snap.bitmap.to_emule_gaps();
+    dl.bitmap = Some(snap.bitmap.clone());
+    Ok(())
+}
+
 fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
     let cancel = Arc::new(AtomicBool::new(false));
     if let Ok(mut map) = rt.download_cancels.lock()
@@ -2058,8 +2112,9 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
             rmdf_coalesce_bytes,
             proxy,
         ) = {
-            let st = rt.state.lock().unwrap();
-            let Some(dl) = st.downloads.iter().find(|d| d.id == download_id) else {
+            let mut st = rt.state.lock().unwrap();
+            let temp_dir = PathBuf::from(&st.config.temp_dir);
+            let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id) else {
                 return;
             };
             if !matches!(dl.status, DownloadStatus::Downloading | DownloadStatus::Waiting)
@@ -2067,11 +2122,18 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
             {
                 return;
             }
-            let mut snap = RmdlSnapshot::from_download_item(dl, false);
+            let mut snap = RmdlSnapshot::from_download_item(dl, !dl.is_native_rmdl);
             if snap.bitmap.chunk_count > 1
                 && !ed2k::verify_ed2k_hashset(snap.file_size, &snap.ed2k_md4, &snap.ed2k_part_hashes)
             {
                 snap.ed2k_part_hashes.clear();
+            }
+            if !dl.is_native_rmdl
+                && let Err(err) = persist_download_snapshot(&temp_dir, dl, &mut snap)
+            {
+                dl.status = DownloadStatus::Error(err.to_string());
+                st.push_log(LogLevel::Error, "RMDF", format!("Could not migrate legacy download: {err}"));
+                return;
             }
             (
                 snap,
@@ -2251,11 +2313,6 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
             if !peers.is_empty() {
                 let peer_queue = Arc::new(Mutex::new(VecDeque::from(peers.clone())));
                 let worker_count = peers.len().clamp(1, max_peers_per_file);
-                let per_peer_kbps = if max_dl_kbps > 0 {
-                    (max_dl_kbps / worker_count as u32).max(1)
-                } else {
-                    0
-                };
 
                 let mut handles = Vec::with_capacity(worker_count);
                 for _ in 0..worker_count {
@@ -2326,7 +2383,8 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                                 &nick_w,
                                 client_port,
                                 user_hash,
-                                per_peer_kbps,
+                                &rt_w.download_rate_limiter,
+                                max_dl_kbps,
                                 proxy_w.as_ref(),
                                 &sh,
                                 &cancel_w,
@@ -2566,24 +2624,7 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                                 dl.bitmap = Some(snap.bitmap.clone());
                                 dl.source_met_path = Some(final_path.clone());
                             }
-                            if !st.shared_files.iter().any(|sf| sf.file_hash == file_hash) {
-                                let sid = st.alloc_id();
-                                st.shared_files.push(SharedFile {
-                                    id: sid,
-                                    file_name: file_name.clone(),
-                                    file_path: Some(final_path.clone()),
-                                    file_hash,
-                                    part_hashes: snap.ed2k_part_hashes.clone(),
-                                    aich_hash: None,
-                                    file_size,
-                                    file_type: infer_file_type(&file_name),
-                                    priority: Priority::Auto,
-                                    requests: 0,
-                                    accepted_requests: 0,
-                                    transferred_total: 0,
-                                    last_modified: chrono::Utc::now().timestamp() as u32,
-                                });
-                            }
+                            st.register_completed_share(&snap, final_path.clone());
                             st.push_log(
                                 LogLevel::Success,
                                 "Download",

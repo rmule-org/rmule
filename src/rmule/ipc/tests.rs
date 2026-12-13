@@ -55,6 +55,29 @@ fn test_import_preserves_distinct_dynamic_servers_and_hashless_friends() {
 }
 
 #[test]
+fn test_historical_share_is_published_only_after_download_completes() {
+    use crate::rmule::{emule, storage::rmdf::RmdlSnapshot};
+    let dir = tempfile::tempdir().unwrap();
+    emule::generate_sample_emule_dir(dir.path()).unwrap();
+    let mut state = super::server::DaemonState::new(dir.path().join("cfg"));
+    state.apply_imported(emule::import_single_file(&dir.path().join("known.met"), 1));
+    assert!(!state.shared_files.is_empty());
+    assert!(state.publishable_shared_files().is_empty());
+
+    let mut imported = emule::import_single_file(&dir.path().join("Temp/001.part.met"), 1);
+    let existing_id = state.shared_files[0].id;
+    imported.downloads[0].file_hash = state.shared_files[0].file_hash;
+    let snap = RmdlSnapshot::from_download_item(&imported.downloads[0], false);
+    let path = dir.path().join("downloaded.bin");
+    std::fs::write(&path, b"download").unwrap();
+    state.register_completed_share(&snap, path.clone());
+    let files = state.publishable_shared_files();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].id, existing_id);
+    assert_eq!(files[0].file_path.as_ref(), Some(&path));
+}
+
+#[test]
 fn test_daemon_ipc_full_lifecycle_and_reconnect_persistence() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let endpoint = tmp.path().join("test_rmuled.sock");
@@ -373,6 +396,35 @@ fn test_add_ed2k_link_auto_starts_download_and_respects_paused_config() {
 
     let _ = client.call(RpcRequest::Shutdown);
     let _ = handle.join();
+}
+
+#[test]
+fn test_legacy_payload_survives_native_save_and_reload() {
+    use crate::rmule::{config, emule, model::RMuleConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join("cfg");
+    let temp_dir = dir.path().join("native");
+    let legacy_dir = dir.path().join("legacy");
+    emule::generate_sample_emule_dir(&legacy_dir).unwrap();
+    let cfg = RMuleConfig {
+        temp_dir: temp_dir.display().to_string(),
+        ..Default::default()
+    };
+    config::save_rmule_toml_atomic(&config_dir.join("rmule.toml"), &cfg).unwrap();
+    let part_path = legacy_dir.join("Temp/001.part");
+    std::fs::write(&part_path, b"payload").unwrap();
+    let mut imported = emule::import_single_file(&legacy_dir.join("Temp/001.part.met"), 1);
+    let download = &mut imported.downloads[0];
+    download.status = DownloadStatus::Paused;
+    download.bitmap.as_mut().unwrap().add_downloaded_range(0, 7);
+    let digest = crate::rmule::model::encode_hex_upper(&download.file_hash);
+    let mut state = super::server::DaemonState::new(config_dir.clone());
+    state.apply_imported(imported);
+    assert!(!state.save_all_rmdl().1);
+    assert_eq!(std::fs::read(temp_dir.join(format!("{digest}.rmpart"))).unwrap(), b"payload");
+    assert_eq!(std::fs::read(&part_path).unwrap(), b"payload");
+    let reloaded = super::server::DaemonState::new(config_dir);
+    assert_eq!(reloaded.downloads[0].completed_bytes, 7);
 }
 
 #[test]
@@ -837,6 +889,18 @@ fn test_rpc_get_state_if_changed_skips_unchanged_snapshot() {
         other => panic!("expected Unchanged, got {other:?}"),
     }
 
+    // Statistics are published by the background sampler without an RPC mutation.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = client.call(RpcRequest::GetStateIfChanged { since_rev: rev1 }).unwrap();
+        if let RpcResponse::State { snapshot, .. } = response {
+            assert!(!snapshot.stat_history.is_empty());
+            break;
+        }
+        assert!(Instant::now() < deadline, "background changes must advance the revision");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     // Mutating request advances state_rev
     client
         .call(RpcRequest::AddServer {
@@ -1001,6 +1065,7 @@ fn test_concurrent_ensure_server_connected_establishes_single_session() {
         download_cancels: Arc::new(Mutex::new(HashMap::new())),
         download_locks: Arc::new(Mutex::new(HashMap::new())),
         found_sources: Arc::new(Mutex::new(HashMap::new())),
+        download_rate_limiter: crate::rmule::network::DownloadRateLimiter::default(),
         upload_ctrl: Arc::new(crate::rmule::network::UploadController::new(4)),
         server_connect_lock: Mutex::new(()),
     });
