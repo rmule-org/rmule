@@ -66,6 +66,81 @@ impl PartStore {
         })
     }
 
+    pub(crate) fn migrate_legacy_part(
+        temp_dir: &Path,
+        met_path: &Path,
+        snap: &mut RmdlSnapshot,
+    ) -> RmdfResult<()> {
+        if snap.status == DownloadStatus::Complete {
+            return Ok(());
+        }
+        let name = met_path.file_name().and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".met.bak").or_else(|| name.strip_suffix(".met")))
+            .filter(|name| name.ends_with(".part"))
+            .ok_or_else(|| RmdfError::Corrupted("Invalid legacy part.met filename".to_owned()))?;
+        let source = match File::open(met_path.with_file_name(name)) {
+            Ok(file) => file,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                snap.bitmap.clip_to_file_len(0);
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        snap.bitmap.clip_to_file_len(source.metadata()?.len());
+        if snap.bitmap.completed_bytes() == 0 {
+            return Ok(());
+        }
+        fs::create_dir_all(temp_dir)?;
+        let dest = temp_dir.join(snap.rmpart_file_name());
+        let existing = match OpenOptions::new().read(true).write(true).open(&dest) {
+            Ok(file) => Some(file),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
+        };
+        let mut random = [0u8; 8];
+        platform::fill_os_random(&mut random)?;
+        let staging = dest.with_extension(format!("rmpart.{:016x}.tmp", u64::from_le_bytes(random)));
+        let creating_part = existing.is_none();
+        let target = match existing {
+            Some(file) => file,
+            None => OpenOptions::new().write(true).create_new(true).open(&staging)?,
+        };
+        let result = (|| -> RmdfResult<()> {
+            let mut comparison = vec![0u8; 256 * 1024];
+            let mut cursor = 0;
+            let mut buffer = vec![0u8; 256 * 1024];
+            for gap in snap.bitmap.to_emule_gaps().into_iter().chain(std::iter::once(
+                crate::rmule::model::GapRange { start: snap.file_size, end: snap.file_size },
+            )) {
+                while cursor < gap.start {
+                    let len = (gap.start - cursor).min(buffer.len() as u64) as usize;
+                    if platform::read_exact_or_zero_at(&source, cursor, &mut buffer[..len])? != len {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+                    }
+                    if creating_part {
+                        platform::write_all_at(&target, cursor, &buffer[..len])?;
+                    } else if platform::read_exact_or_zero_at(&target, cursor, &mut comparison[..len])? != len
+                        || comparison[..len] != buffer[..len]
+                    {
+                        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Existing native part differs from the legacy data").into());
+                    }
+                    cursor += len as u64;
+                }
+                cursor = gap.end;
+            }
+            platform::sync_file_durable(&target)?;
+            drop(target);
+            if creating_part {
+                platform::atomic_replace(&staging, &dest)?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&staging);
+        }
+        result
+    }
+
     pub fn set_durable_flush_interval(&mut self, interval: Duration) {
         self.durable_flush_interval = interval;
     }
