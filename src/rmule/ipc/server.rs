@@ -248,19 +248,20 @@ impl DaemonState {
             self.persist_config_best_effort();
         }
 
-        let mut existing_srv: HashSet<(Ipv4Addr, u16)> =
-            self.servers.iter().map(|s| (s.ip, s.port)).collect();
+        let mut existing_srv: HashMap<String, usize> = self
+            .servers
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| (s.address().to_ascii_lowercase(), idx))
+            .collect();
         for mut srv in data.servers {
-            if existing_srv.insert((srv.ip, srv.port)) {
+            let key = srv.address().to_ascii_lowercase();
+            if let Some(&idx) = existing_srv.get(&key) {
+                self.servers[idx].is_static |= srv.is_static;
+            } else {
+                existing_srv.insert(key, self.servers.len());
                 srv.id = self.alloc_id();
                 self.servers.push(srv);
-            } else if srv.is_static
-                && let Some(existing) = self
-                    .servers
-                    .iter_mut()
-                    .find(|s| s.ip == srv.ip && s.port == srv.port)
-            {
-                existing.is_static = true;
             }
         }
 
@@ -317,10 +318,9 @@ impl DaemonState {
             }
         }
 
-        let mut existing_friends: HashSet<[u8; 16]> =
-            self.friends.iter().map(|f| f.user_hash).collect();
+        let mut existing_friends: HashSet<_> = self.friends.iter().map(FriendEntry::identity).collect();
         for mut fr in data.friends {
-            if existing_friends.insert(fr.user_hash) {
+            if existing_friends.insert(fr.identity()) {
                 fr.id = self.alloc_id();
                 self.friends.push(fr);
             }
