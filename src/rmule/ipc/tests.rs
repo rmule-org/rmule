@@ -1172,3 +1172,17 @@ fn test_daemon_cbor_state_loads_independently_and_ignores_json() {
     std::fs::remove_file(dir.join("cancelled.cbor")).expect("remove native snapshot");
     assert!(DaemonState::new(dir).cancelled_hashes.is_empty());
 }
+
+#[test]
+fn test_invalid_config_is_preserved_on_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rmule.toml");
+    let invalid = b"nick = [";
+    std::fs::write(&path, invalid).unwrap();
+
+    let state = super::server::DaemonState::new(dir.path().to_owned());
+    assert!(state.logs.iter().any(|log| log.message.contains("Could not load rmule.toml")));
+    state.persist_config_best_effort();
+
+    assert_eq!(std::fs::read(path).unwrap(), invalid);
+}
