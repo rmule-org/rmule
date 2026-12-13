@@ -75,6 +75,7 @@ pub struct DaemonState {
     pub last_import_report: Option<ImportReport>,
     pub next_id: u64,
     pub state_rev: u64,
+    server_stats_in_progress: bool,
 }
 
 impl DaemonState {
@@ -115,6 +116,7 @@ impl DaemonState {
             last_import_report: None,
             next_id,
             state_rev: 1,
+            server_stats_in_progress: false,
         };
 
         state.push_log(
@@ -675,14 +677,19 @@ impl DaemonServer {
             spawn_remote_rpc_listener(self.runtime.clone(), bind_addr, password);
         }
 
+        let active_local_rpc = Arc::new(AtomicUsize::new(0));
         while !self.runtime.shutdown.load(Ordering::Acquire)
             && !platform::signal_shutdown_requested()
         {
             match listener.accept_nonblocking() {
                 Ok(Some(stream)) => {
+                    let Some(slot) = try_acquire_conn_slot(&active_local_rpc, MAX_CONCURRENT_LOCAL_RPC) else {
+                        continue;
+                    };
                     let rt = self.runtime.clone();
                     let token = expected_token.clone();
-                    std::thread::spawn(move || {
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        let _slot = slot;
                         let _ = handle_client(stream, rt, token);
                     });
                 }
@@ -734,7 +741,9 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_RPC_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CONCURRENT_LOCAL_RPC: usize = 32;
+const MAX_SERVER_STATS_WORKERS: usize = 8;
 const MAX_CONCURRENT_REMOTE_RPC: usize = 32;
 const DEFAULT_INBOUND_P2P_CONNS: usize = 64;
 const MAX_INBOUND_P2P_CONNS_CAP: usize = 256;
@@ -893,13 +902,9 @@ fn spawn_remote_rpc_listener(rt: Arc<DaemonRuntime>, bind_addr: String, password
         while !rt.shutdown.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((stream, peer)) => {
-                    let prev = active_conns.fetch_add(1, Ordering::AcqRel);
-                    if prev >= MAX_CONCURRENT_REMOTE_RPC {
-                        active_conns.fetch_sub(1, Ordering::AcqRel);
-                        drop(stream);
+                    let Some(guard) = try_acquire_conn_slot(&active_conns, MAX_CONCURRENT_REMOTE_RPC) else {
                         continue;
-                    }
-                    let guard = ActiveConnGuard(active_conns.clone());
+                    };
                     let _ = stream.set_nodelay(true);
                     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
                     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
@@ -907,7 +912,7 @@ fn spawn_remote_rpc_listener(rt: Arc<DaemonRuntime>, bind_addr: String, password
                     let pw = password.clone();
                     let limiter = auth_limiter.clone();
                     let peer_ip = peer.ip();
-                    std::thread::spawn(move || {
+                    let _ = std::thread::Builder::new().spawn(move || {
                         let _guard = guard;
                         let _ = handle_stream(stream, rt_c, Some(pw), Some((peer_ip, limiter)));
                     });
@@ -2408,6 +2413,80 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
     });
 }
 
+fn start_server_stats_refresh(rt: &Arc<DaemonRuntime>, server_id: Option<u64>) -> RpcResponse {
+    let mut st = rt.state.lock().unwrap();
+    let targets: Vec<_> = st.servers.iter()
+        .filter(|server| server_id.is_none_or(|id| server.id == id))
+        .filter(|server| !st.is_server_ip_blocked(server.ip))
+        .map(|server| (server.id, server.ip, server.port))
+        .collect();
+    if targets.is_empty() {
+        return RpcResponse::Error { message: "No eligible servers to probe.".to_string() };
+    }
+    let message = if st.server_stats_in_progress {
+        "UDP server status refresh already in progress."
+    } else {
+        st.server_stats_in_progress = true;
+        let runtime = rt.clone();
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            let next = AtomicUsize::new(0);
+            let results = std::thread::scope(|scope| {
+                (0..targets.len().min(MAX_SERVER_STATS_WORKERS))
+                    .filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, || {
+                        let mut results = Vec::new();
+                        while !runtime.shutdown.load(Ordering::Acquire) {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&(id, ip, port)) = targets.get(i) else {
+                                break;
+                            };
+                            results.push(network::query_server_udp_stats(id, ip, port));
+                        }
+                        results
+                    }).ok())
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .filter_map(|worker| worker.join().ok())
+                    .flatten()
+                    .collect::<Vec<_>>()
+            });
+            let mut st = runtime.state.lock().unwrap();
+            let mut updated = 0;
+            for result in results {
+                if let Some(server) = st.servers.iter_mut().find(|s| s.id == result.server_id) {
+                    if result.reachable {
+                        server.ping_ms = result.latency_ms;
+                        server.users = result.users.unwrap_or(server.users);
+                        server.files = result.files.unwrap_or(server.files);
+                        server.max_users = result.max_users.unwrap_or(server.max_users);
+                        server.soft_files = result.soft_files.unwrap_or(server.soft_files);
+                        server.hard_files = result.hard_files.unwrap_or(server.hard_files);
+                        server.low_id_users = result.low_id_users.unwrap_or(server.low_id_users);
+                        server.fail_count = 0;
+                        updated += 1;
+                    } else if server_id.is_some() {
+                        server.fail_count = server.fail_count.saturating_add(1);
+                    }
+                }
+            }
+            st.server_stats_in_progress = false;
+            st.push_log(
+                if updated > 0 { LogLevel::Success } else { LogLevel::Warning },
+                "Servers",
+                format!("UDP status refresh completed: {updated}/{} servers responded.", targets.len()),
+            );
+        }) {
+            st.server_stats_in_progress = false;
+            return RpcResponse::Error { message: format!("Failed to start server status refresh: {e}") };
+        }
+        "Started UDP server status refresh."
+    };
+    RpcResponse::State {
+        message: Some(message.to_owned()),
+        is_error: false,
+        snapshot: Box::new(st.snapshot()),
+    }
+}
+
 fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
     let is_read_only = matches!(
         req,
@@ -2917,115 +2996,8 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                 snapshot: Box::new(st.snapshot()),
             }
         }
-        RpcRequest::ProbeServerStats { id } => {
-            let target = {
-                let st = state_lock.lock().unwrap();
-                st.servers
-                    .iter()
-                    .find(|s| s.id == id)
-                    .map(|s| (s.name.clone(), s.ip, s.port))
-            };
-            let Some((name, ip, port)) = target else {
-                return RpcResponse::Error {
-                    message: format!("Server id {id} not found"),
-                };
-            };
-            let res = network::query_server_udp_stats(id, ip, port);
-            let mut st = state_lock.lock().unwrap();
-            if let Some(srv) = st.servers.iter_mut().find(|s| s.id == id) {
-                if res.reachable {
-                    srv.ping_ms = res.latency_ms;
-                    if let Some(u) = res.users {
-                        srv.users = u;
-                    }
-                    if let Some(f) = res.files {
-                        srv.files = f;
-                    }
-                    if let Some(m) = res.max_users {
-                        srv.max_users = m;
-                    }
-                    if let Some(sf) = res.soft_files {
-                        srv.soft_files = sf;
-                    }
-                    if let Some(hf) = res.hard_files {
-                        srv.hard_files = hf;
-                    }
-                    if let Some(li) = res.low_id_users {
-                        srv.low_id_users = li;
-                    }
-                    srv.fail_count = 0;
-                    st.push_log(LogLevel::Success, "Servers", format!("{name}: {}", res.message));
-                } else {
-                    srv.fail_count += 1;
-                    st.push_log(LogLevel::Warning, "Servers", format!("{name}: {}", res.message));
-                }
-            }
-            RpcResponse::State {
-                message: Some(format!("{name}: {}", res.message)),
-                is_error: !res.reachable,
-                snapshot: Box::new(st.snapshot()),
-            }
-        }
-        RpcRequest::RefreshServerStats => {
-            let targets: Vec<(u64, Ipv4Addr, u16)> = {
-                let st = state_lock.lock().unwrap();
-                st.servers.iter().map(|s| (s.id, s.ip, s.port)).collect()
-            };
-            let handles: Vec<_> = targets
-                .into_iter()
-                .map(|(id, ip, port)| {
-                    std::thread::spawn(move || network::query_server_udp_stats(id, ip, port))
-                })
-                .collect();
-            let results: Vec<_> = handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .collect();
-
-            let mut updated = 0usize;
-            let mut st = state_lock.lock().unwrap();
-            for res in results {
-                if res.reachable
-                    && let Some(srv) = st.servers.iter_mut().find(|s| s.id == res.server_id)
-                {
-                    srv.ping_ms = res.latency_ms;
-                    if let Some(u) = res.users {
-                        srv.users = u;
-                    }
-                    if let Some(f) = res.files {
-                        srv.files = f;
-                    }
-                    if let Some(m) = res.max_users {
-                        srv.max_users = m;
-                    }
-                    if let Some(sf) = res.soft_files {
-                        srv.soft_files = sf;
-                    }
-                    if let Some(hf) = res.hard_files {
-                        srv.hard_files = hf;
-                    }
-                    if let Some(li) = res.low_id_users {
-                        srv.low_id_users = li;
-                    }
-                    srv.fail_count = 0;
-                    updated += 1;
-                }
-            }
-            let msg = format!(
-                "UDP status refresh completed: {updated}/{} servers responded with live users & files.",
-                st.servers.len()
-            );
-            st.push_log(
-                if updated > 0 { LogLevel::Success } else { LogLevel::Warning },
-                "Servers",
-                msg.clone(),
-            );
-            RpcResponse::State {
-                message: Some(msg),
-                is_error: updated == 0,
-                snapshot: Box::new(st.snapshot()),
-            }
-        }
+        RpcRequest::ProbeServerStats { id } => start_server_stats_refresh(rt, Some(id)),
+        RpcRequest::RefreshServerStats => start_server_stats_refresh(rt, None),
         RpcRequest::BootstrapKad => {
             let seeds: Vec<KadNode> = {
                 let st = state_lock.lock().unwrap();
