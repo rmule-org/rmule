@@ -3580,7 +3580,8 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                             st.ed2k_state == ConnectionState::Connected,
                             st.servers
                                 .iter()
-                                .map(|s| (s.name.clone(), s.ip, s.port))
+                                .filter(|s| !st.is_server_ip_blocked(s.ip))
+                                .map(|s| (s.name.clone(), s.ip, s.port, s.udp_flags))
                                 .collect::<Vec<_>>(),
                         )
                     };

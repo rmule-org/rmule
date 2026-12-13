@@ -21,6 +21,7 @@ const OP_SERVERMESSAGE: u8 = 0x38;
 const OP_IDCHANGE: u8 = 0x40;
 const OP_FOUNDSOURCES: u8 = 0x42;
 const OP_GLOBSEARCHREQ2: u8 = 0x92;
+const SRV_UDPFLG_EXT_GETFILES: u32 = 0x02;
 const OP_GLOBGETSOURCES2: u8 = 0x94;
 const OP_GLOBSTATREQ: u8 = 0x96;
 const OP_GLOBSTATRES: u8 = 0x97;
@@ -1107,10 +1108,73 @@ pub fn parse_found_sources(body: &[u8]) -> Option<([u8; 16], Vec<(Ipv4Addr, u16)
     Some((file_hash, peers, low_ids))
 }
 
-/// Runs a multi-server eD2K UDP global search (`OP_GLOBSEARCHREQ` 0x98 + `OP_GLOBSEARCHREQ2` 0x92),
-/// streaming batches of deduplicated results and progress percentages (0..=100) to `on_update`.
+#[derive(Default)]
+struct GlobalSearchReplies {
+    reports: HashMap<(SocketAddrV4, [u8; 16]), (u32, u32)>,
+    totals: HashMap<[u8; 16], SearchResult>,
+    responders: HashSet<SocketAddrV4>,
+}
+
+impl GlobalSearchReplies {
+    fn record(&mut self, server: SocketAddrV4, item: SearchResult) -> Option<SearchResult> {
+        const MAX_REPORTS: usize = 100_000;
+        let key = (server, item.file_hash);
+        if self.reports.len() >= MAX_REPORTS && !self.reports.contains_key(&key) {
+            return None;
+        }
+        let old = self.reports.entry(key).or_default();
+        let sources = item.sources.saturating_sub(old.0);
+        let complete_sources = item.complete_sources.saturating_sub(old.1);
+        old.0 = old.0.max(item.sources);
+        old.1 = old.1.max(item.complete_sources);
+        match self.totals.entry(item.file_hash) {
+            std::collections::hash_map::Entry::Vacant(slot) => Some(slot.insert(item).clone()),
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                if sources == 0 && complete_sources == 0 {
+                    return None;
+                }
+                let total = slot.get_mut();
+                total.sources = total.sources.saturating_add(sources);
+                total.complete_sources = total.complete_sources.saturating_add(complete_sources);
+                Some(total.clone())
+            }
+        }
+    }
+
+    fn collect(
+        &mut self,
+        sock: &UdpSocket,
+        sent_to: &HashMap<SocketAddrV4, &str>,
+        duration: Duration,
+        cancel: &AtomicBool,
+    ) -> Vec<SearchResult> {
+        let mut batch = Vec::new();
+        let mut buf = [0u8; 65535];
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
+            match sock.recv_from(&mut buf) {
+                Ok((n, SocketAddr::V4(src)))
+                    if n >= 2 && buf[0] == OP_EDONKEYHEADER && buf[1] == OP_GLOBSEARCHRES =>
+                {
+                    if let Some(origin) = sent_to.get(&src) {
+                        self.responders.insert(src);
+                        for item in parse_udp_search_result_packet(&buf[2..n], origin) {
+                            batch.extend(self.record(src, item));
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        batch
+    }
+}
+
+/// Queries each eD2K server using its advertised UDP search capability.
+/// Each emitted result carries the cumulative source totals across servers.
 pub fn run_udp_global_search<F>(
-    servers: &[(String, Ipv4Addr, u16)],
+    servers: &[(String, Ipv4Addr, u16, u32)],
     query: &str,
     file_type: &str,
     cancel: &AtomicBool,
@@ -1118,10 +1182,6 @@ pub fn run_udp_global_search<F>(
 ) where
     F: FnMut(u8, String, Vec<SearchResult>),
 {
-    if servers.is_empty() {
-        on_update(100, "No servers configured for global search.".to_string(), Vec::new());
-        return;
-    }
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
         on_update(100, "Failed to bind local UDP socket.".to_string(), Vec::new());
         return;
@@ -1140,55 +1200,43 @@ pub fn run_udp_global_search<F>(
     pkt_v2.push(OP_GLOBSEARCHREQ2);
     pkt_v2.extend_from_slice(&expr);
 
-    let mut ip_to_name: HashMap<Ipv4Addr, String> = HashMap::new();
-    for (name, ip, _) in servers {
-        ip_to_name.insert(*ip, name.clone());
+    let mut seen_targets = HashSet::new();
+    let targets: Vec<_> = servers
+        .iter()
+        .filter_map(|(name, ip, tcp_port, flags)| {
+            let target = SocketAddrV4::new(*ip, tcp_port.checked_add(4)?);
+            seen_targets.insert(target).then_some((name.as_str(), target, *flags))
+        })
+        .collect();
+    if targets.is_empty() {
+        on_update(100, "No servers configured for global search.".to_string(), Vec::new());
+        return;
     }
-
-    let total = servers.len();
-    let mut sent = 0usize;
-    let mut responded_ips: HashSet<Ipv4Addr> = HashSet::new();
-    let mut buf = [0u8; 65535];
+    let total = targets.len();
+    let mut sent_to = HashMap::new();
+    let mut processed = 0;
+    let mut replies = GlobalSearchReplies::default();
 
     // Send staggered queries to servers (2 per tick) while draining incoming results
-    for chunk in servers.chunks(2) {
+    for chunk in targets.chunks(2) {
         if cancel.load(Ordering::Acquire) {
             on_update(100, "Search stopped.".to_string(), Vec::new());
             return;
         }
-        for (_, ip, tcp_port) in chunk {
-            if let Some(udp_port) = tcp_port.checked_add(4) {
-                let target = SocketAddr::V4(SocketAddrV4::new(*ip, udp_port));
-                let _ = sock.send_to(&pkt_v1, target);
-                let _ = sock.send_to(&pkt_v2, target);
-            }
-            sent += 1;
-        }
-
-        let mut batch = Vec::new();
-        let tick_until = Instant::now() + Duration::from_millis(260);
-        while Instant::now() < tick_until && !cancel.load(Ordering::Acquire) {
-            match sock.recv_from(&mut buf) {
-                Ok((n, SocketAddr::V4(src)))
-                    if n >= 2 && buf[0] == OP_EDONKEYHEADER && buf[1] == OP_GLOBSEARCHRES =>
-                {
-                    responded_ips.insert(*src.ip());
-                    let origin = ip_to_name
-                        .get(src.ip())
-                        .cloned()
-                        .unwrap_or_else(|| src.ip().to_string());
-                    batch.extend(parse_udp_search_result_packet(&buf[2..n], &origin));
-                }
-                Ok(_) => {}
-                Err(_) => break,
+        for &(name, target, flags) in chunk {
+            let packet = if flags & SRV_UDPFLG_EXT_GETFILES != 0 { &pkt_v2 } else { &pkt_v1 };
+            if sock.send_to(packet, target).is_ok() {
+                sent_to.insert(target, name);
             }
         }
-        let pct = ((sent * 65) / total).clamp(5, 65) as u8;
+        processed += chunk.len();
+        let batch = replies.collect(&sock, &sent_to, Duration::from_millis(260), cancel);
+        let pct = ((processed * 65) / total).clamp(5, 65) as u8;
         on_update(
             pct,
             format!(
-                "Querying global servers ({sent}/{total}, {} responded)...",
-                responded_ips.len()
+                "Querying global servers ({processed}/{total}, {} responded)...",
+                replies.responders.len()
             ),
             batch,
         );
@@ -1202,24 +1250,7 @@ pub fn run_udp_global_search<F>(
             on_update(100, "Search stopped.".to_string(), Vec::new());
             return;
         }
-        let mut batch = Vec::new();
-        let step_until = Instant::now() + Duration::from_millis(250);
-        while Instant::now() < step_until && !cancel.load(Ordering::Acquire) {
-            match sock.recv_from(&mut buf) {
-                Ok((n, SocketAddr::V4(src)))
-                    if n >= 2 && buf[0] == OP_EDONKEYHEADER && buf[1] == OP_GLOBSEARCHRES =>
-                {
-                    responded_ips.insert(*src.ip());
-                    let origin = ip_to_name
-                        .get(src.ip())
-                        .cloned()
-                        .unwrap_or_else(|| src.ip().to_string());
-                    batch.extend(parse_udp_search_result_packet(&buf[2..n], &origin));
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
+        let batch = replies.collect(&sock, &sent_to, Duration::from_millis(250), cancel);
         let elapsed_ratio =
             (tail_start.elapsed().as_secs_f32() / tail_duration.as_secs_f32()).clamp(0.0, 1.0);
         let pct = (65.0 + elapsed_ratio * 34.0) as u8;
@@ -1227,7 +1258,7 @@ pub fn run_udp_global_search<F>(
             pct.min(99),
             format!(
                 "Collecting global results ({}/{} servers responded)...",
-                responded_ips.len(),
+                replies.responders.len(),
                 total
             ),
             batch,
@@ -1238,7 +1269,7 @@ pub fn run_udp_global_search<F>(
         100,
         format!(
             "Global search complete ({}/{} servers responded).",
-            responded_ips.len(),
+            replies.responders.len(),
             total
         ),
         Vec::new(),
@@ -3632,6 +3663,65 @@ mod tests {
         assert!(!is_within_in_flight(100, 50, &in_flight));
         assert!(!is_within_in_flight(368_640, 378_880, &in_flight));
         assert!(!is_within_in_flight(180_000, 190_000, &in_flight));
+    }
+
+    #[test]
+    fn test_global_search_selects_one_request_and_sums_distinct_server_reports() {
+        let legacy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let extended = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for server in [&legacy, &extended] {
+            server.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        }
+        let local = Ipv4Addr::LOCALHOST;
+        let servers = [
+            ("legacy".to_string(), local, legacy.local_addr().unwrap().port() - 4, 0),
+            ("extended".to_string(), local, extended.local_addr().unwrap().port() - 4, 2),
+        ];
+        let cancel = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let search = scope.spawn(|| {
+                let mut counts = (0, 0);
+                run_udp_global_search(&servers, "a", "All", &cancel, |_, _, results| {
+                    for item in results {
+                        counts = (item.sources, item.complete_sources);
+                        if counts == (17, 7) {
+                            cancel.store(true, Ordering::Release);
+                        }
+                    }
+                });
+                counts
+            });
+            let mut request = [0; 128];
+            let (legacy_len, client) = legacy.recv_from(&mut request).unwrap();
+            assert!(legacy_len > 2);
+            assert_eq!(request[..2], [0xE3, 0x98]);
+            let (extended_len, other_client) = extended.recv_from(&mut request).unwrap();
+            assert!(extended_len > 2);
+            assert_eq!(request[..2], [0xE3, 0x92]);
+            assert_eq!(client, other_client);
+
+            let send_reply = |socket: &UdpSocket, sources, complete| {
+                let mut reply = vec![0xE3, 0x99];
+                reply.extend_from_slice(&[0xAA; 16]);
+                reply.extend_from_slice(&[0; 6]);
+                reply.extend_from_slice(&[4, 0, 0, 0]);
+                reply.extend_from_slice(&[0x91, 0x01, b'a']);
+                reply.extend_from_slice(&[0x89, 0x02, 16]);
+                reply.extend_from_slice(&[0x89, 0x15, sources]);
+                reply.extend_from_slice(&[0x89, 0x30, complete]);
+                socket.send_to(&reply, client).unwrap();
+            };
+            send_reply(&legacy, 10, 4);
+            send_reply(&legacy, 10, 4);
+            send_reply(&extended, 5, 2);
+            send_reply(&legacy, 12, 5);
+            assert_eq!(search.join().unwrap(), (17, 7));
+
+            for server in [&legacy, &extended] {
+                server.set_nonblocking(true).unwrap();
+                assert_eq!(server.recv_from(&mut request).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            }
+        });
     }
 
     #[test]
