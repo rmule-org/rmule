@@ -3343,6 +3343,234 @@ fn decode_chunked_body(mut data: &[u8]) -> io::Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    fn transfer_snapshot(file_size: u64, hash: [u8; 16]) -> crate::rmule::storage::rmdf::RmdlSnapshot {
+        use crate::rmule::model::{DownloadStatus, Priority};
+        use crate::rmule::storage::{bitmap::TransferBitmap, rmdf::RmdlSnapshot};
+
+        RmdlSnapshot {
+            flags: 0,
+            status: DownloadStatus::Downloading,
+            priority: Priority::Normal,
+            category: 0,
+            file_size,
+            ed2k_md4: hash,
+            created_at: 0,
+            updated_at: 0,
+            last_seen_complete: 0,
+            transferred_bytes: 0,
+            file_name: "fixture.bin".into(),
+            target_dir: String::new(),
+            file_type: String::new(),
+            part_file_alias: None,
+            aich_hash: None,
+            blake3_root: None,
+            ed2k_part_hashes: Vec::new(),
+            blake3_chunk_hashes: Vec::new(),
+            bitmap: TransferBitmap::new(file_size),
+            cached_peers: Vec::new(),
+            raw_tags: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn loopback_upload_download_supports_both_offset_widths_and_reuses_slots() {
+        use crate::rmule::ed2k::{Md4, md4_digest};
+        use crate::rmule::model::ED2K_CHUNK_SIZE;
+        use crate::rmule::storage::{bitmap::ED2K_BLOCK_SIZE, part_store::PartStore};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..ED2K_BLOCK_SIZE * 4).map(|i| (i % 241) as u8).collect();
+        let file = dir.path().join("published.bin");
+        std::fs::write(&file, &payload).unwrap();
+        for persistent in [true, false] {
+            for large in [false, true] {
+                let file_size = if large {
+                    u64::from(u32::MAX) + 100
+                } else {
+                    payload.len() as u64
+                };
+                let hashes = if large {
+                    vec![md4_digest(b"fixture part"); file_size.div_ceil(ED2K_CHUNK_SIZE) as usize]
+                } else {
+                    Vec::new()
+                };
+                let hash = if large {
+                    let mut root = Md4::new();
+                    for part in &hashes {
+                        root.update(part);
+                    }
+                    root.finalize()
+                } else {
+                    md4_digest(&payload)
+                };
+
+                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let shared_file = SharedFile {
+                    id: 1,
+                    file_name: "published.bin".into(),
+                    file_path: Some(file.clone()),
+                    file_hash: hash,
+                    part_hashes: hashes.clone(),
+                    aich_hash: None,
+                    file_size,
+                    file_type: "Other".into(),
+                    priority: crate::rmule::model::Priority::Normal,
+                    requests: 0,
+                    accepted_requests: 0,
+                    transferred_total: 0,
+                    last_modified: 0,
+                };
+                let uploader = std::thread::spawn(move || {
+                    let (stream, _) = listener.accept().unwrap();
+                    let controller = UploadController::new(1);
+                    let mut uploaded = 0;
+                    handle_inbound_peer(
+                        stream,
+                        "download-client",
+                        "Uploader",
+                        4662,
+                        Some([3; 16]),
+                        0,
+                        10,
+                        &controller,
+                        &HashMap::new(),
+                        ObfuscationPolicy {
+                            supported: true,
+                            requested: false,
+                            required: false,
+                        },
+                        vec![shared_file],
+                        &AtomicBool::new(false),
+                        |_, total, _| uploaded = total,
+                    );
+                    assert!(!controller.has_slot("download-client"));
+                    uploaded
+                });
+
+                let mut snap = transfer_snapshot(file_size, hash);
+                snap.bitmap
+                    .add_downloaded_range(payload.len() as u64, file_size);
+                let data_dir = dir.path().join(format!("{persistent}-{large}"));
+                let mut store = PartStore::open(&data_dir, &snap).unwrap();
+                let cancel = AtomicBool::new(false);
+                let mut received = 0;
+                if persistent {
+                    let context = Arc::new(Mutex::new(SharedDownloadContext {
+                        store,
+                        snap,
+                        claimed_blocks: HashSet::new(),
+                    }));
+                    let mut named = false;
+                    let mut saw_status = false;
+                    let downloaded = download_from_peer_shared(
+                        Ipv4Addr::LOCALHOST,
+                        port,
+                        "Peer",
+                        4663,
+                        Some([4; 16]),
+                        &DownloadRateLimiter::default(),
+                        0,
+                        None,
+                        &context,
+                        &cancel,
+                        |event, _| {
+                            named |= event.remote_file_name.as_deref() == Some("published.bin");
+                            saw_status |= event
+                                .available_parts
+                                .as_ref()
+                                .is_some_and(|parts| parts.iter().all(|p| *p));
+                            received += event.bytes_received_delta;
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(downloaded, payload.len() as u64);
+                    assert!(named && saw_status);
+                    let ctx = Arc::try_unwrap(context).ok().unwrap().into_inner().unwrap();
+                    assert!(ctx.claimed_blocks.is_empty());
+                    store = ctx.store;
+                    snap = ctx.snap;
+                } else {
+                    let downloaded = download_from_peer(
+                        Ipv4Addr::LOCALHOST,
+                        port,
+                        "Peer",
+                        4663,
+                        None,
+                        &mut store,
+                        &mut snap,
+                        &cancel,
+                        |event, _| received += event.bytes_received_delta,
+                    )
+                    .unwrap();
+                    assert_eq!(downloaded, payload.len() as u64);
+                }
+                store.flush_durable(&mut snap).unwrap();
+                assert_eq!(received, payload.len() as u64);
+                assert_eq!(uploader.join().unwrap(), payload.len() as u64);
+                assert_eq!(snap.ed2k_part_hashes, hashes);
+                assert_eq!(snap.bitmap.completed_bytes(), file_size);
+                assert_eq!(std::fs::read(store.part_path()).unwrap(), payload);
+            }
+        }
+    }
+
+    #[test]
+    fn http_updates_follow_redirects_and_decode_chunked_payloads() {
+        use std::io::{BufRead, BufReader};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let worker = std::thread::spawn(move || {
+            for (path, response) in [
+                (
+                    "/initial",
+                    "HTTP/1.1 302 Found\r\nLocation: /servers\r\n\r\n",
+                ),
+                (
+                    "/servers",
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;tag=value\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+                ),
+                ("/missing", "HTTP/1.1 404 Not Found\r\n\r\n"),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line, format!("GET {path} HTTP/1.1\r\n"));
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        assert_eq!(
+            fetch_http_bytes(&format!("{base}/initial")).unwrap(),
+            b"abcde"
+        );
+        assert!(
+            fetch_http_bytes(&format!("{base}/missing"))
+                .unwrap_err()
+                .to_string()
+                .contains("404")
+        );
+        assert_eq!(
+            fetch_http_bytes("https://127.0.0.1/").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        worker.join().unwrap();
+    }
+
     #[test]
     fn test_sending_part_length_is_bounded_before_narrowing() {
         let start = 1u64 << 32;

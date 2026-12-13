@@ -214,6 +214,108 @@ fn test_sample_emule_directory_full_roundtrip() {
 }
 
 #[test]
+fn single_file_imports_keep_the_corresponding_profile_records() {
+    let dir = tempfile::tempdir().unwrap();
+    generate_sample_emule_dir(dir.path()).unwrap();
+    let profile = import_emule_directory(dir.path(), 1);
+    let single = |name| import_single_file(&dir.path().join(name), 1);
+
+    assert_eq!(
+        single("staticservers.dat").report.static_servers_imported,
+        2
+    );
+    assert_eq!(single("clients.met").credits.len(), profile.credits.len());
+    assert_eq!(single("emfriends.met").friends.len(), profile.friends.len());
+    assert_eq!(single("shareddir.dat").shared_dirs, profile.shared_dirs);
+    assert_eq!(single("addresses.dat").server_urls, profile.server_urls);
+    assert_eq!(
+        single("canceled.met").cancelled_hashes,
+        profile.cancelled_hashes
+    );
+    assert_eq!(
+        single("preferences.dat").identity.unwrap().user_hash,
+        profile.identity.unwrap().user_hash
+    );
+    assert!(single("cryptkey.dat").identity.is_none());
+    assert!(single("amule.conf").report.warnings[0].contains("rmule.toml"));
+
+    let legacy = single("Temp/001.part.met");
+    let snap =
+        crate::rmule::storage::rmdf::RmdlSnapshot::from_download_item(&legacy.downloads[0], true);
+    let path = dir.path().join(snap.rmdl_file_name());
+    crate::rmule::storage::rmdf::save_rmdl_atomic(&path, &snap).unwrap();
+    let native = import_single_file(&path, 99);
+    assert!(native.downloads[0].is_native_rmdl);
+    assert_eq!(native.downloads[0].id, 99);
+    assert_eq!(native.downloads[0].file_hash, legacy.downloads[0].file_hash);
+    assert_eq!(
+        native.downloads[0].completed_bytes,
+        legacy.downloads[0].completed_bytes
+    );
+}
+
+#[test]
+fn single_file_import_reports_corrupt_and_missing_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in [
+        "clients.met",
+        "server.met",
+        "emfriends.met",
+        "nodes.dat",
+        "broken.part.met",
+    ] {
+        let path = dir.path().join(name);
+        let missing = import_single_file(&path, 1);
+        assert_eq!(missing.report.total_items(), 0);
+        assert!(missing.report.warnings[0].contains("Read error"), "{name}");
+        std::fs::write(&path, [0xff]).unwrap();
+        let malformed = import_single_file(&path, 1);
+        assert_eq!(malformed.report.total_items(), 0);
+        assert!(
+            malformed.report.warnings[0].contains("Failed to parse"),
+            "{name}"
+        );
+    }
+    let invalid = dir.path().join("bad.rmdl");
+    std::fs::write(&invalid, b"invalid").unwrap();
+    assert!(!import_single_file(&invalid, 1).report.warnings.is_empty());
+    let invalid = dir.path().join("preferences.dat");
+    std::fs::write(&invalid, b"\0").unwrap();
+    assert!(import_single_file(&invalid, 1).identity.is_none());
+}
+
+#[test]
+fn link_list_import_handles_files_servers_and_list_urls_together() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("list.txt");
+    std::fs::write(
+        &path,
+        concat!(
+            "# test list\n",
+            "ed2k://|file|name.txt|3|A448017AAF21D8525FC10AE87AA6729D|/\n",
+            "ed2k://|file|empty.bin|0|31D6CFE0D16AE931B73C59D7E0C089C0|/\n",
+            "ed2k://|server|127.0.0.1|4661|/\n",
+            "ed2k://|server|unresolved.example|4661|/\n",
+            "ed2k://|serverlist|http://fixture.invalid/server.met|/\n",
+            "ed2k://|nodeslist|http://fixture.invalid/nodes.dat|/\n",
+        ),
+    )
+    .unwrap();
+    let imported = import_single_file(&path, 12);
+    assert_eq!(imported.report.files_processed, ["list.txt"]);
+    assert_eq!(imported.report.ed2k_links_imported, 2);
+    assert_eq!(imported.downloads[0].id, 12);
+    assert_eq!(imported.downloads[0].file_name, "name.txt");
+    assert!(imported.downloads[1].gaps.is_empty());
+    assert_eq!(imported.servers.len(), 1);
+    assert_eq!(imported.servers[0].id, 14);
+    assert_eq!(imported.server_urls.len(), 2);
+
+    std::fs::write(&path, "not an ed2k list").unwrap();
+    assert!(import_single_file(&path, 1).report.warnings[0].contains("Unrecognized"));
+}
+
+#[test]
 fn test_ipfilter_padded_octets() {
     let text = "001.002.003.004 - 001.002.003.255 , 000 , Bogon Test\n";
     let rules = config::parse_ipfilter_dat(text);
