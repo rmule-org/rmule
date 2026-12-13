@@ -812,6 +812,18 @@ fn test_rpc_get_state_if_changed_skips_unchanged_snapshot() {
         other => panic!("expected Unchanged, got {other:?}"),
     }
 
+    // Statistics are published by the background sampler without an RPC mutation.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let response = client.call(RpcRequest::GetStateIfChanged { since_rev: rev1 }).unwrap();
+        if let RpcResponse::State { snapshot, .. } = response {
+            assert!(!snapshot.stat_history.is_empty());
+            break;
+        }
+        assert!(Instant::now() < deadline, "background changes must advance the revision");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
     // Mutating request advances state_rev
     client
         .call(RpcRequest::AddServer {
