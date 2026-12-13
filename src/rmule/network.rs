@@ -60,6 +60,7 @@ const CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT: u32 = (1 << 4) | (1 << 7) | 2;
 /// NEWTAGS (0x08) | UNICODE (0x10) | LARGEFILES (0x100) | RELATEDSEARCH (0x200) | TYPETAGINTEGER (0x400).
 /// Compression (0x01) is intentionally omitted so server messages & status arrive in plain 0xE3 framing.
 const RMULE_SERVER_TCP_FLAGS: u32 = 0x08 | 0x10 | 0x100 | 0x200 | 0x400;
+const SRV_TCPFLG_COMPRESSION: u32 = 0x01;
 
 #[derive(Debug, Clone)]
 pub struct ServerProbeResult {
@@ -68,6 +69,7 @@ pub struct ServerProbeResult {
     pub latency_ms: Option<u32>,
     pub client_id: Option<u32>,
     pub is_high_id: bool,
+    pub tcp_flags: u32,
     pub users: Option<u32>,
     pub files: Option<u32>,
     pub max_users: Option<u32>,
@@ -86,6 +88,7 @@ impl ServerProbeResult {
             latency_ms: None,
             client_id: None,
             is_high_id: false,
+            tcp_flags: 0,
             users: None,
             files: None,
             max_users: None,
@@ -101,7 +104,7 @@ impl ServerProbeResult {
 /// Decoded server-to-client eD2K TCP control packet.
 #[derive(Debug, Clone)]
 pub enum ServerTcpEvent {
-    IdChange { client_id: u32, is_high_id: bool },
+    IdChange { client_id: u32, is_high_id: bool, tcp_flags: u32 },
     ServerStatus { users: u32, files: u32 },
     ServerMessage(String),
     SearchResults(Vec<SearchResult>),
@@ -152,6 +155,9 @@ pub fn drain_ed2k_frames(buf: &mut Vec<u8>) -> Vec<ServerTcpEvent> {
                     events.push(ServerTcpEvent::IdChange {
                         client_id: cid,
                         is_high_id: cid >= HIGH_ID_THRESHOLD,
+                        tcp_flags: body.get(4..8)
+                            .and_then(|flags| flags.try_into().ok())
+                            .map_or(0, u32::from_le_bytes),
                     });
                 }
                 OP_SERVERSTATUS if body.len() >= 8 => {
@@ -261,6 +267,7 @@ pub fn query_server_udp_stats(server_id: u64, ip: Ipv4Addr, tcp_port: u16) -> Se
                 latency_ms: Some(latency_ms),
                 client_id: None,
                 is_high_id: false,
+                tcp_flags: 0,
                 users: Some(users),
                 files: Some(files),
                 max_users,
@@ -480,6 +487,7 @@ pub fn connect_ed2k_server(
     let mut tmp = [0u8; 2048];
     let mut client_id: Option<u32> = None;
     let mut is_high_id = false;
+    let mut tcp_flags = 0;
     let mut users: Option<u32> = None;
     let mut files: Option<u32> = None;
     let mut server_messages: Vec<String> = Vec::new();
@@ -500,9 +508,11 @@ pub fn connect_ed2k_server(
                         ServerTcpEvent::IdChange {
                             client_id: cid,
                             is_high_id: high,
+                            tcp_flags: flags,
                         } => {
                             client_id = Some(cid);
                             is_high_id = high;
+                            tcp_flags = flags;
                             // Give the server a short grace window to send OP_SERVERSTATUS / OP_SERVERIDENT
                             let short_deadline = Instant::now() + Duration::from_millis(300);
                             if short_deadline < deadline {
@@ -553,6 +563,7 @@ pub fn connect_ed2k_server(
                 latency_ms: Some(latency_ms),
                 client_id: None,
                 is_high_id: false,
+                tcp_flags,
                 users,
                 files,
                 max_users: None,
@@ -579,6 +590,7 @@ pub fn connect_ed2k_server(
                 latency_ms: Some(latency_ms),
                 client_id: None,
                 is_high_id: false,
+                tcp_flags,
                 users,
                 files,
                 max_users: None,
@@ -620,6 +632,7 @@ pub fn connect_ed2k_server(
         latency_ms: Some(latency_ms),
         client_id: Some(cid),
         is_high_id,
+        tcp_flags,
         users,
         files,
         max_users,
@@ -1443,7 +1456,7 @@ fn build_peer_hello(nick: &str, client_port: u16, user_hash_override: Option<[u8
     let mut body = Vec::with_capacity(96);
     body.push(16u8); // user hash length
     body.extend_from_slice(&user_hash);
-    body.extend_from_slice(&123_456u32.to_le_bytes()); // client_id
+    body.extend_from_slice(&0u32.to_le_bytes()); // No server-scoped ID is advertised to a direct peer.
     body.extend_from_slice(&client_port.to_le_bytes());
     body.extend_from_slice(&5u32.to_le_bytes()); // 5 tags (includes LargeFiles >4 GiB; no compression)
 
@@ -2227,15 +2240,27 @@ where
 }
 
 /// Builds a server `OP_OFFERFILES` (0x15) packet publishing local shared files to the connected eD2K server.
-pub fn build_offer_files_packet(files: &[SharedFile], client_port: u16) -> Vec<u8> {
+pub fn build_offer_files_packet(
+    files: &[SharedFile],
+    client_id: u32,
+    client_port: u16,
+    server_tcp_flags: u32,
+) -> Vec<u8> {
     let limit = files.len().min(200);
     let mut body = Vec::with_capacity(4 + limit * 64);
     body.extend_from_slice(&(limit as u32).to_le_bytes());
+    let (offer_id, offer_port) = if server_tcp_flags & SRV_TCPFLG_COMPRESSION != 0 {
+        // Extended offers use the complete file sentinel in both address fields.
+        (0xFBFB_FBFBu32, 0xFBFBu16)
+    } else if client_id >= HIGH_ID_THRESHOLD {
+        (client_id, client_port)
+    } else {
+        (0, 0)
+    };
     for f in files.iter().take(limit) {
         body.extend_from_slice(&f.file_hash);
-        // Complete file marker in OP_OFFERFILES: client_id = 0xFCFCFCFC, port = 0xFCFC (or actual port)
-        body.extend_from_slice(&0xFCFC_FCFCu32.to_le_bytes());
-        body.extend_from_slice(&client_port.to_le_bytes());
+        body.extend_from_slice(&offer_id.to_le_bytes());
+        body.extend_from_slice(&offer_port.to_le_bytes());
         let tag_count = if f.file_size > u32::MAX as u64 { 4u32 } else { 3u32 };
         body.extend_from_slice(&tag_count.to_le_bytes());
         let _ = crate::rmule::emule::tag::write_tag(
@@ -3336,9 +3361,43 @@ mod tests {
             events[2],
             ServerTcpEvent::IdChange {
                 client_id: 3_570_610,
-                is_high_id: false
+                is_high_id: false,
+                tcp_flags: 0
             }
         ));
+    }
+
+    #[test]
+    fn test_complete_offer_uses_capability_specific_address_fields() {
+        let mut login_reply = vec![0xE3, 9, 0, 0, 0, 0x40, 203, 0, 113, 2, 0x01, 0, 0, 0];
+        let events = drain_ed2k_frames(&mut login_reply);
+        let [ServerTcpEvent::IdChange { client_id, tcp_flags, .. }] = events.as_slice()
+        else {
+            panic!("expected OP_IDCHANGE");
+        };
+        let files = [SharedFile {
+            id: 1,
+            file_name: "example.txt".into(),
+            file_path: None,
+            file_hash: [0xAA; 16],
+            part_hashes: Vec::new(),
+            aich_hash: None,
+            file_size: 42,
+            file_type: "Doc".into(),
+            priority: crate::rmule::model::Priority::Normal,
+            requests: 0,
+            accepted_requests: 0,
+            transferred_total: 0,
+            last_modified: 0,
+        }];
+        let extended = build_offer_files_packet(&files, *client_id, 4662, *tcp_flags);
+        assert_eq!(extended[5], 0x15);
+        assert_eq!(&extended[6..10], &[1, 0, 0, 0]);
+        assert_eq!(&extended[26..32], &[0xFB; 6]);
+        let legacy_high = build_offer_files_packet(&files, *client_id, 4662, 0);
+        assert_eq!(&legacy_high[26..32], &[203, 0, 113, 2, 0x36, 0x12]);
+        let legacy_low = build_offer_files_packet(&files, 123_456, 4662, 0);
+        assert_eq!(&legacy_low[26..32], &[0; 6]);
     }
 
     #[test]
@@ -3683,6 +3742,8 @@ mod tests {
         // 1. Both OP_HELLO and OP_HELLOANSWER include CT_EMULE_MISCOPTIONS2 (0xFE) with LargeFiles bit 4
         let hello = build_peer_hello("rMuleTest", 4662, None);
         let ans = build_peer_hello_answer("rMuleTest", 4662, None);
+        assert_eq!(&hello[23..27], &[0; 4]);
+        assert_eq!(&ans[22..26], &[0; 4]);
         let expected_tag = [
             0x03, 0x01, 0x00, 0xFE,
             (CT_EMULE_MISCOPTIONS2_LARGEFILES_CRYPT & 0xFF) as u8,
