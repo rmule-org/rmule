@@ -51,16 +51,18 @@ pub fn save_rmule_toml_atomic(path: &Path, cfg: &RMuleConfig) -> std::io::Result
 }
 
 /// Loads `rmule.toml` from `config_dir`.
-pub fn load_rmule_config(config_dir: &Path) -> (RMuleConfig, Option<PathBuf>) {
+pub fn load_rmule_config(config_dir: &Path) -> std::io::Result<(RMuleConfig, Option<PathBuf>)> {
     let toml_path = config_dir.join("rmule.toml");
-    if toml_path.is_file()
-        && let Ok(text) = std::fs::read_to_string(&toml_path)
-        && let Ok(cfg) = parse_rmule_toml(&text)
-    {
-        return (cfg, Some(toml_path));
-    }
-
-    (RMuleConfig::default(), None)
+    let text = match std::fs::read_to_string(&toml_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((RMuleConfig::default(), None));
+        }
+        Err(err) => return Err(err),
+    };
+    let cfg = parse_rmule_toml(&text)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+    Ok((cfg, Some(toml_path)))
 }
 
 /// Parses an INI-style rMule / eD2K configuration file (`rmule.conf` or `amule.conf`).
@@ -490,7 +492,7 @@ mod atomic_config_tests {
             assert_eq!(mode, 0o600, "rmule.toml must be owner-only 0600");
         }
 
-        let (loaded, loaded_path) = load_rmule_config(tmp.path());
+        let (loaded, loaded_path) = load_rmule_config(tmp.path()).expect("load config");
         assert_eq!(loaded_path.as_deref(), Some(path.as_path()));
         assert_eq!(loaded.ec_password, "super-secret-ec-pass");
         assert_eq!(loaded.proxy_password, "proxy-secret");

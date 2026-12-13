@@ -50,6 +50,7 @@ pub struct DaemonState {
     pub started_at: Instant,
     pub config_dir: PathBuf,
     pub config: RMuleConfig,
+    config_load_error: Option<String>,
     pub identity: Option<ClientIdentity>,
     pub categories: Vec<DownloadCategory>,
     pub servers: Vec<ServerEntry>,
@@ -81,7 +82,11 @@ pub struct DaemonState {
 
 impl DaemonState {
     pub fn new(config_dir: PathBuf) -> Self {
-        let (config, loaded_conf_path) = rmule_config::load_rmule_config(&config_dir);
+        let (config, loaded_conf_path, config_load_error) =
+            match rmule_config::load_rmule_config(&config_dir) {
+                Ok((config, path)) => (config, path, None),
+                Err(err) => (RMuleConfig::default(), None, Some(err.to_string())),
+            };
 
         let initial_categories = rmule_config::extract_categories(&config);
         let default_srvs = defaults::default_servers(1);
@@ -91,6 +96,7 @@ impl DaemonState {
             started_at: Instant::now(),
             config_dir,
             config,
+            config_load_error,
             identity: None,
             categories: initial_categories,
             servers: default_srvs,
@@ -134,6 +140,14 @@ impl DaemonState {
                 LogLevel::Success,
                 "Config",
                 format!("Loaded config from {}", conf_path.display()),
+            );
+        }
+
+        if let Some(err) = &state.config_load_error {
+            state.push_log(
+                LogLevel::Error,
+                "Config",
+                format!("Could not load rmule.toml. Repair the file and restart before saving preferences: {err}"),
             );
         }
 
@@ -417,11 +431,19 @@ impl DaemonState {
     }
 
     pub fn persist_config_best_effort(&self) {
-        let _ = fs::create_dir_all(&self.config_dir);
-        let toml_path = self.config_dir.join("rmule.toml");
-        let mut config = self.config.clone();
+        let _ = self.persist_config(&self.config);
+    }
+
+    fn persist_config(&self, config: &RMuleConfig) -> io::Result<()> {
+        if self.config_load_error.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Repair rmule.toml and restart before saving preferences",
+            ));
+        }
+        let mut config = config.clone();
         config.download_categories = self.categories.clone();
-        let _ = rmule_config::save_rmule_toml_atomic(&toml_path, &config);
+        rmule_config::save_rmule_toml_atomic(&self.config_dir.join("rmule.toml"), &config)
     }
 
     pub fn load_persisted_state_best_effort(&mut self) {
@@ -3877,8 +3899,12 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
         }
         RpcRequest::UpdateConfig { config } => {
             let mut st = state_lock.lock().unwrap();
+            if let Err(err) = st.persist_config(&config) {
+                return RpcResponse::Error {
+                    message: format!("Could not save rmule.toml: {err}"),
+                };
+            }
             st.config = config;
-            st.persist_config_best_effort();
             st.push_log(
                 LogLevel::Success,
                 "Config",
