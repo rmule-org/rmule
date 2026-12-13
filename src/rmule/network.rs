@@ -1053,11 +1053,11 @@ pub fn parse_udp_search_result_packet(body: &[u8], origin: &str) -> Vec<SearchRe
     out
 }
 
+pub type FoundSources = ([u8; 16], Vec<(Ipv4Addr, u16)>, Vec<u32>);
+
 /// Parses UDP `OP_GLOBFOUNDSOURCES` (0x9B) payload containing 1 or more `[hash][count][peers]`
 /// blocks separated by the 2-byte `0xE3 0x9B` header.
-pub fn parse_udp_found_sources_packet(
-    body: &[u8],
-) -> Vec<([u8; 16], Vec<(Ipv4Addr, u16)>, Vec<u32>)> {
+pub fn parse_udp_found_sources_packet(body: &[u8]) -> Vec<FoundSources> {
     let mut pos = 0usize;
     let mut out = Vec::new();
     while pos + 17 <= body.len() {
@@ -1095,7 +1095,7 @@ pub fn build_callback_request_packet(target_client_id: u32) -> Vec<u8> {
 
 /// Parses TCP `OP_FOUNDSOURCES` (0x42) payload: `[16-byte hash][count: u8][count * (ip: u32, port: u16)]`.
 /// Returns `(file_hash, high_id_peers, low_id_client_ids)`.
-pub fn parse_found_sources(body: &[u8]) -> Option<([u8; 16], Vec<(Ipv4Addr, u16)>, Vec<u32>)> {
+pub fn parse_found_sources(body: &[u8]) -> Option<FoundSources> {
     if body.len() < 17 {
         return None;
     }
@@ -1553,6 +1553,7 @@ fn build_request_parts(file_hash: &[u8; 16], ranges: &[(u64, u64)], use_i64: boo
 
 /// Connects to a single HighID eD2K peer and pulls missing blocks directly into `store` + `snap`.
 /// Returns `Ok(bytes_downloaded)` (which may be 0 if peer put us in queue or closed), or `Err` on I/O failure.
+#[expect(clippy::too_many_arguments, reason = "Preserve the public single-peer download signature")]
 pub fn download_from_peer<F>(
     peer_ip: Ipv4Addr,
     peer_port: u16,
@@ -1898,16 +1899,19 @@ impl DownloadRateLimiter {
 }
 
 /// invoking `store.maybe_flush_durable(&mut snap)` periodically (every 15s or per 9.28 MiB chunk)
+pub(crate) struct PeerDownloadSettings<'a> {
+    pub nick: &'a str,
+    pub client_port: u16,
+    pub user_hash: Option<[u8; 16]>,
+    pub max_download_kbps: u32,
+    pub proxy: Option<&'a Socks5Config>,
+}
+
 /// Pulls unclaimed blocks from a HighID peer using the daemon's shared download limit.
 pub(crate) fn download_from_peer_shared<F>(
-    peer_ip: Ipv4Addr,
-    peer_port: u16,
-    nick: &str,
-    client_port: u16,
-    user_hash: Option<[u8; 16]>,
+    target: SocketAddrV4,
+    settings: PeerDownloadSettings<'_>,
     rate_limiter: &DownloadRateLimiter,
-    max_download_kbps: u32,
-    proxy: Option<&Socks5Config>,
     shared: &Arc<Mutex<SharedDownloadContext>>,
     cancel: &AtomicBool,
     mut on_progress: F,
@@ -1924,14 +1928,17 @@ where
         )
     };
     let use_i64 = file_size > u32::MAX as u64;
-    let target_v4 = SocketAddrV4::new(peer_ip, peer_port);
-    let peer_label = format!("{peer_ip}:{peer_port}");
-    let mut stream = connect_tcp_maybe_socks5(target_v4, Duration::from_millis(2500), proxy)?;
+    let peer_label = target.to_string();
+    let mut stream = connect_tcp_maybe_socks5(target, Duration::from_millis(2500), settings.proxy)?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
 
-    stream.write_all(&build_peer_hello(nick, client_port, user_hash))?;
+    stream.write_all(&build_peer_hello(
+        settings.nick,
+        settings.client_port,
+        settings.user_hash,
+    ))?;
 
     let mut pending = Vec::with_capacity(64 * 1024);
     let mut tmp = [0u8; 32 * 1024];
@@ -2209,21 +2216,21 @@ where
                                     }
                                 }
                             }
-                            (OP_EDONKEYHEADER, OP_FILESTATUS) if body.len() >= 18 => {
-                                if body[0..16] == file_hash {
-                                    let ctx = shared.lock().unwrap();
-                                    let expected_chunks = ctx.snap.bitmap.chunk_count;
-                                    if let Some(parts) = parse_filestatus_parts(body, expected_chunks) {
-                                        peer_available_parts = Some(parts.clone());
-                                        on_progress(
-                                            PeerTransferUpdate {
-                                                peer_label: peer_label.clone(),
-                                                available_parts: Some(parts),
-                                                ..Default::default()
-                                            },
-                                            &ctx.snap,
-                                        );
-                                    }
+                            (OP_EDONKEYHEADER, OP_FILESTATUS)
+                                if body.len() >= 18 && body[0..16] == file_hash =>
+                            {
+                                let ctx = shared.lock().unwrap();
+                                let expected_chunks = ctx.snap.bitmap.chunk_count;
+                                if let Some(parts) = parse_filestatus_parts(body, expected_chunks) {
+                                    peer_available_parts = Some(parts.clone());
+                                    on_progress(
+                                        PeerTransferUpdate {
+                                            peer_label: peer_label.clone(),
+                                            available_parts: Some(parts),
+                                            ..Default::default()
+                                        },
+                                        &ctx.snap,
+                                    );
                                 }
                             }
                             _ => {}
@@ -2236,7 +2243,7 @@ where
 
                     rate_limiter.pace(
                         total_downloaded - downloaded_before_read,
-                        max_download_kbps,
+                        settings.max_download_kbps,
                         cancel,
                     );
                     last_activity = Instant::now();
@@ -2505,12 +2512,14 @@ impl UploadController {
     }
 }
 
+pub type RequestedParts = ([u8; 16], Vec<(u64, u64)>);
+
 /// Parses and validates an eD2K `OP_REQUESTPARTS` (0x47) payload.
 /// Returns `None` if malformed or if any non-empty range exceeds `ED2K_MAX_REQUEST_PART_LEN` (180 KiB).
 pub fn parse_and_validate_request_parts(
     body: &[u8],
     file_size: u64,
-) -> Option<([u8; 16], Vec<(u64, u64)>)> {
+) -> Option<RequestedParts> {
     if body.len() < 40 {
         return None;
     }
@@ -2552,7 +2561,7 @@ pub fn parse_and_validate_request_parts(
 pub fn parse_and_validate_request_parts_i64(
     body: &[u8],
     file_size: u64,
-) -> Option<([u8; 16], Vec<(u64, u64)>)> {
+) -> Option<RequestedParts> {
     if body.len() < 64 {
         return None;
     }
@@ -2709,11 +2718,10 @@ pub fn md5_digest(input: &[u8]) -> [u8; 16] {
     let mut c0: u32 = 0x98ba_dcfe;
     let mut d0: u32 = 0x1032_5476;
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
-        for (i, w) in m.iter_mut().enumerate() {
-            let off = i * 4;
-            *w = u32::from_le_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        for (word, bytes) in m.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*bytes);
         }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {
@@ -3309,10 +3317,7 @@ pub fn fetch_http_bytes(url: &str) -> io::Result<Vec<u8>> {
 
 fn decode_chunked_body(mut data: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
-    loop {
-        let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
+    while let Some(crlf) = data.windows(2).position(|w| w == b"\r\n") {
         let size_str = std::str::from_utf8(&data[..crlf])
             .unwrap_or("0")
             .split(';')
@@ -3465,14 +3470,15 @@ mod tests {
                     let mut named = false;
                     let mut saw_status = false;
                     let downloaded = download_from_peer_shared(
-                        Ipv4Addr::LOCALHOST,
-                        port,
-                        "Peer",
-                        4663,
-                        Some([4; 16]),
+                        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port),
+                        PeerDownloadSettings {
+                            nick: "Peer",
+                            client_port: 4663,
+                            user_hash: Some([4; 16]),
+                            max_download_kbps: 0,
+                            proxy: None,
+                        },
                         &DownloadRateLimiter::default(),
-                        0,
-                        None,
                         &context,
                         &cancel,
                         |event, _| {

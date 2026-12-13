@@ -110,7 +110,7 @@ pub enum RpcRequest {
     },
     ToggleFriendSlot { id: u64 },
     SendFriendMessage { id: u64, text: String },
-    UpdateConfig { config: RMuleConfig },
+    UpdateConfig { config: Box<RMuleConfig> },
     Shutdown,
 }
 

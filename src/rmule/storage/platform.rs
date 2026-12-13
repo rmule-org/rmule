@@ -317,22 +317,6 @@ pub fn fill_os_random(buf: &mut [u8]) -> io::Result<()> {
     }
 }
 
-#[cfg(test)]
-mod platform_security_tests {
-    use super::*;
-
-    #[test]
-    fn test_fill_os_random_produces_distinct_non_zero_tokens() {
-        let mut a = [0u8; 16];
-        let mut b = [0u8; 16];
-        fill_os_random(&mut a).expect("csprng a");
-        fill_os_random(&mut b).expect("csprng b");
-        assert_ne!(a, [0u8; 16]);
-        assert_ne!(b, [0u8; 16]);
-        assert_ne!(a, b);
-    }
-}
-
 /// Returns true if an `io::Error` indicates a cross-volume / cross-device rename error
 /// (`EXDEV` on Unix, `ERROR_NOT_SAME_DEVICE` on Windows).
 pub fn is_cross_device_error(err: &io::Error) -> bool {
@@ -511,5 +495,21 @@ pub fn check_disk_space_guard(path: &Path, min_free_mb: u64) -> Result<u64, Stri
         ))
     } else {
         Ok(free)
+    }
+}
+
+#[cfg(test)]
+mod platform_security_tests {
+    use super::*;
+
+    #[test]
+    fn test_fill_os_random_produces_distinct_non_zero_tokens() {
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
+        fill_os_random(&mut a).expect("csprng a");
+        fill_os_random(&mut b).expect("csprng b");
+        assert_ne!(a, [0u8; 16]);
+        assert_ne!(b, [0u8; 16]);
+        assert_ne!(a, b);
     }
 }

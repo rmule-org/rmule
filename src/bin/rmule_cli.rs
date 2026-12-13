@@ -135,7 +135,7 @@ fn main() {
         },
         "servers" => match call_state(&client, RpcRequest::GetState) {
             Ok((_, mut snap)) => {
-                snap.servers.sort_by(|a, b| b.users.cmp(&a.users));
+                snap.servers.sort_by_key(|server| std::cmp::Reverse(server.users));
                 println!(
                     "{BOLD}{:<4} {:<30} {:<21} {:>9} {:>11} {:>7} {:<7}{RESET}",
                     "ID", "SERVER NAME", "ADDRESS", "USERS", "FILES", "PING", "PRIO"

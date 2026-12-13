@@ -100,7 +100,7 @@ impl RMuleApp {
                                             let cfg = this.config.clone();
                                             this.dispatch_rpc(
                                                 crate::rmule::ipc::protocol::RpcRequest::UpdateConfig {
-                                                    config: cfg,
+                                                    config: Box::new(cfg),
                                                 },
                                                 window,
                                                 cx,

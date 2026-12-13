@@ -602,9 +602,9 @@ fn test_part_store_coalesce_preserves_trailing_bytes_on_same_offset_shorter_writ
     // 1. Write 0..1000 buffered in memory
     store.write_slice(0, &vec![0x11u8; 1000], &mut snap).expect("write full");
     // 2. Shorter write at exact same offset 0..200 must NOT clobber 200..1000
-    store.write_slice(0, &vec![0x22u8; 200], &mut snap).expect("write shorter same offset");
+    store.write_slice(0, &[0x22u8; 200], &mut snap).expect("write shorter same offset");
     // 3. Interior overlapping write 300..500 must preserve surrounding bytes
-    store.write_slice(300, &vec![0x33u8; 200], &mut snap).expect("write interior");
+    store.write_slice(300, &[0x33u8; 200], &mut snap).expect("write interior");
 
     assert!(store.verify_chunk(0, &mut snap).expect("verify chunk"));
     let final_path = store

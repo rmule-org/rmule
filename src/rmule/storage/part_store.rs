@@ -180,8 +180,8 @@ impl PartStore {
                 snap.file_size
             )));
         }
-        if snap.bitmap.chunk_size > 0 {
-            let first_chunk = (offset / snap.bitmap.chunk_size) as usize;
+        let chunk_idx = offset.checked_div(snap.bitmap.chunk_size).map(|index| index as usize);
+        if let Some(first_chunk) = chunk_idx {
             let last_chunk = ((end - 1) / snap.bitmap.chunk_size) as usize;
             for c in first_chunk..=last_chunk {
                 if snap.bitmap.chunk_state(c) == RmdfChunkState::Verified {
@@ -241,11 +241,6 @@ impl PartStore {
             self.pending_writes.insert(merged_start, merged);
         }
 
-        let chunk_idx = if snap.bitmap.chunk_size > 0 {
-            Some((offset / snap.bitmap.chunk_size) as usize)
-        } else {
-            None
-        };
         let prev_chunk_state = chunk_idx.map(|c| snap.bitmap.chunk_state(c));
 
         snap.transferred_bytes = snap.transferred_bytes.saturating_add(data.len() as u64);
@@ -314,6 +309,7 @@ impl PartStore {
     /// Performs a durable Data-Before-Metadata flush if there are dirty writes AND either:
     /// - `durable_flush_interval` (default 15s) has elapsed since the last durable flush, OR
     /// - a full 9.28 MiB eD2K chunk just completed.
+    ///
     /// Returns `Ok(true)` if a durable flush occurred.
     pub fn maybe_flush_durable(&mut self, snap: &mut RmdlSnapshot) -> RmdfResult<bool> {
         if !self.dirty_since_durable {
@@ -716,11 +712,10 @@ pub fn sha1_digest(input: &[u8]) -> [u8; 20] {
     let mut h3: u32 = 0x1032_5476;
     let mut h4: u32 = 0xC3D2_E1F0;
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for i in 0..16 {
-            let off = i * 4;
-            w[i] = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+        for (word, bytes) in w.iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *word = u32::from_be_bytes(*bytes);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
