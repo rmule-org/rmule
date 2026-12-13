@@ -18,6 +18,43 @@ fn test_generate_demo_emule_preserves_rpc_command() {
 }
 
 #[test]
+fn test_import_preserves_distinct_dynamic_servers_and_hashless_friends() {
+    use crate::rmule::emule::{ImportedEmuleData, staticservers::parse_staticservers_dat};
+    use crate::rmule::ipc::server::DaemonState;
+    use crate::rmule::model::FriendEntry;
+    use std::net::Ipv4Addr;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut state = DaemonState::new(tmp.path().to_path_buf());
+    let make_import = || ImportedEmuleData {
+        servers: parse_staticservers_dat("alpha.example:4661,0,Alpha\nbeta.example:4661,0,Beta\nALPHA.EXAMPLE:4661,0,Duplicate", 1),
+        friends: [("Alice", 1), ("Bob", 2), ("Alice again", 1)]
+            .into_iter()
+            .map(|(name, host)| FriendEntry {
+                id: 0,
+                name: name.to_owned(),
+                user_hash: [0; 16],
+                last_ip: Some(Ipv4Addr::new(203, 0, 113, host)),
+                last_port: 4662,
+                last_seen: 0,
+                last_chatted: 0,
+                has_friend_slot: false,
+                messages: Vec::new(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+
+    let initial_servers = state.servers.len();
+    state.apply_imported(make_import());
+    state.apply_imported(make_import());
+    assert_eq!(state.servers.len(), initial_servers + 2);
+    assert_eq!(state.friends.len(), 2);
+    assert_eq!(state.friends[0].name, "Alice");
+    assert_eq!(state.friends[1].name, "Bob");
+}
+
+#[test]
 fn test_daemon_ipc_full_lifecycle_and_reconnect_persistence() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let endpoint = tmp.path().join("test_rmuled.sock");
