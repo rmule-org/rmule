@@ -323,13 +323,15 @@ mod tests {
 
     #[test]
     fn test_rmule_toml_roundtrip() {
-        let mut cfg = RMuleConfig::default();
-        cfg.nick = "rMule TOML User".to_string();
-        cfg.tcp_port = 5662;
-        cfg.min_free_disk_mb = 1024;
-        cfg.external_connections = true;
-        cfg.ec_port = 4712;
-        cfg.ec_password = "secret".to_string();
+        let cfg = RMuleConfig {
+            nick: "rMule TOML User".to_string(),
+            tcp_port: 5662,
+            min_free_disk_mb: 1024,
+            external_connections: true,
+            ec_port: 4712,
+            ec_password: "secret".to_string(),
+            ..Default::default()
+        };
 
         let encoded = format_rmule_toml(&cfg);
         assert!(encoded.contains("nick = \"rMule TOML User\""));
@@ -477,9 +479,11 @@ mod atomic_config_tests {
     fn test_save_rmule_toml_atomic_permissions_and_roundtrip() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path().join("rmule.toml");
-        let mut cfg = RMuleConfig::default();
-        cfg.ec_password = "super-secret-ec-pass".to_string();
-        cfg.proxy_password = "proxy-secret".to_string();
+        let cfg = RMuleConfig {
+            ec_password: "super-secret-ec-pass".to_string(),
+            proxy_password: "proxy-secret".to_string(),
+            ..Default::default()
+        };
 
         save_rmule_toml_atomic(&path, &cfg).expect("atomic save");
         assert!(path.is_file());

@@ -566,7 +566,7 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
     let mut downloader = Daemon::start();
     let mut config = downloader.state().config;
     config.connect_ed2k = true;
-    downloader.call(RpcRequest::UpdateConfig { config });
+    downloader.call(RpcRequest::UpdateConfig { config: Box::new(config) });
     let added = downloader.call(RpcRequest::AddServer {
         name: " ".into(),
         ip: host,
@@ -752,7 +752,7 @@ fn disk_guard_leaves_downloads_paused_and_reports_the_failure() {
     config.min_free_disk_mb = 1_000_000_000_000;
     config.check_disk_space = true;
     config.add_downloads_paused = false;
-    daemon.call(RpcRequest::UpdateConfig { config });
+    daemon.call(RpcRequest::UpdateConfig { config: Box::new(config) });
 
     let response = daemon
         .client

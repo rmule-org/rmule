@@ -18,6 +18,15 @@ fn test_generate_demo_emule_preserves_rpc_command() {
 }
 
 #[test]
+fn test_update_config_preserves_rpc_wire_shape() {
+    let config = crate::rmule::model::RMuleConfig::default();
+    let wire = serde_json::json!({ "cmd": "update_config", "config": config });
+    let request = serde_json::from_value::<RpcRequest>(wire.clone()).unwrap();
+    assert!(matches!(&request, RpcRequest::UpdateConfig { config: decoded } if **decoded == config));
+    assert_eq!(serde_json::to_value(request).unwrap(), wire);
+}
+
+#[test]
 fn test_import_preserves_distinct_dynamic_servers_and_hashless_friends() {
     use crate::rmule::emule::{ImportedEmuleData, staticservers::parse_staticservers_dat};
     use crate::rmule::ipc::server::DaemonState;
@@ -338,7 +347,7 @@ fn test_add_ed2k_link_auto_starts_download_and_respects_paused_config() {
     cfg.add_downloads_paused = false;
     cfg.new_downloads_auto_priority = true;
     client
-        .call(RpcRequest::UpdateConfig { config: cfg.clone() })
+        .call(RpcRequest::UpdateConfig { config: Box::new(cfg.clone()) })
         .expect("update cfg");
 
     // 1. Adding an ed2k link with add_downloads_paused=false starts the worker & creates .rmdl
@@ -376,7 +385,7 @@ fn test_add_ed2k_link_auto_starts_download_and_respects_paused_config() {
     // 2. With add_downloads_paused=true, added link stays Paused and does not spawn a worker
     cfg.add_downloads_paused = true;
     client
-        .call(RpcRequest::UpdateConfig { config: cfg })
+        .call(RpcRequest::UpdateConfig { config: Box::new(cfg) })
         .expect("update paused cfg");
     let hash2 = "FEDCBA9876543210FEDCBA9876543210";
     let link2 = format!("ed2k://|file|paused_start.bin|4096|{hash2}|/");
@@ -444,10 +453,12 @@ fn test_daemon_auto_resumes_active_rmdl_downloads_on_startup() {
     std::fs::create_dir_all(&temp_dir).expect("create temp");
 
     // Pre-write rmule.toml pointing TempDir/IncomingDir to tempdir
-    let mut cfg = RMuleConfig::default();
-    cfg.temp_dir = temp_dir.display().to_string();
-    cfg.incoming_dir = incoming_dir.display().to_string();
-    cfg.tcp_port = 0; // disable inbound P2P listener in unit test
+    let cfg = RMuleConfig {
+        temp_dir: temp_dir.display().to_string(),
+        incoming_dir: incoming_dir.display().to_string(),
+        tcp_port: 0,
+        ..Default::default()
+    };
     std::fs::write(
         config_dir.join("rmule.toml"),
         rmule_config::format_rmule_toml(&cfg),
@@ -623,7 +634,7 @@ fn test_daemon_persists_servers_friends_cancelled_and_kad_across_restart() {
         cfg.temp_dir = tmp.path().join("temp").display().to_string();
         cfg.add_downloads_paused = true;
         client
-            .call(RpcRequest::UpdateConfig { config: cfg })
+            .call(RpcRequest::UpdateConfig { config: Box::new(cfg) })
             .expect("update cfg");
         let hash_hex = "11223344556677889900AABBCCDDEEFF";
         let dl_id = match client

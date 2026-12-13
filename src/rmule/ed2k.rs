@@ -195,8 +195,8 @@ impl Md4 {
 
     fn transform(&mut self, block: &[u8; 64]) {
         let mut x = [0u32; 16];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
-            x[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for (word, chunk) in x.iter_mut().zip(block.as_chunks::<4>().0) {
+            *word = u32::from_le_bytes(*chunk);
         }
 
         let [mut a, mut b, mut c, mut d] = self.state;
@@ -290,6 +290,12 @@ impl Md4 {
     }
 }
 
+impl Default for Md4 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn md4_digest(data: &[u8]) -> [u8; 16] {
     let mut h = Md4::new();
     h.update(data);
@@ -330,7 +336,7 @@ pub fn compute_ed2k_hash_reader<R: Read>(mut reader: R) -> io::Result<([u8; 16],
 
     if chunk_has_data {
         part_hashes.push(hasher.finalize());
-    } else if total_size % ED2K_CHUNK_SIZE == 0 {
+    } else if total_size.is_multiple_of(ED2K_CHUNK_SIZE) {
         part_hashes.push(md4_digest(&[]));
     }
 

@@ -26,7 +26,8 @@ pub fn default_server_urls() -> Vec<String> {
 /// Returns a curated built-in list of well-known public eD2K servers so rMule
 /// works out of the box even before importing an aMule/eMule profile.
 pub fn default_servers(start_id: u64) -> Vec<ServerEntry> {
-    let raw: &[(&str, &str, [u8; 4], u16, Option<&str>, Priority, bool)] = &[
+    type DefaultServer = (&'static str, &'static str, [u8; 4], u16, Option<&'static str>, Priority, bool);
+    let raw: &[DefaultServer] = &[
         (
             "eMule Sunrise",
             "High-availability public eD2K server",

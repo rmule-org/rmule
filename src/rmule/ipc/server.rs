@@ -27,7 +27,7 @@ use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
@@ -661,6 +661,15 @@ pub(crate) struct LocalSearchQueue {
     running: bool,
 }
 
+type FoundSourceCache = HashMap<[u8; 16], Vec<(Ipv4Addr, u16)>>;
+
+struct DownloadFilesToRemove {
+    temp_dir: PathBuf,
+    hash_hex: String,
+    metadata_path: Option<PathBuf>,
+    worker_lock: Arc<Mutex<()>>,
+}
+
 pub struct DaemonRuntime {
     pub state: Arc<Mutex<DaemonState>>,
     pub shutdown: Arc<AtomicBool>,
@@ -670,7 +679,7 @@ pub struct DaemonRuntime {
     pub search_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub download_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub download_locks: Arc<Mutex<HashMap<u64, Arc<Mutex<()>>>>>,
-    pub found_sources: Arc<Mutex<HashMap<[u8; 16], Vec<(Ipv4Addr, u16)>>>>,
+    pub found_sources: Arc<Mutex<FoundSourceCache>>,
     pub(crate) download_rate_limiter: network::DownloadRateLimiter,
     pub upload_ctrl: Arc<network::UploadController>,
     pub server_connect_lock: Mutex<()>,
@@ -860,14 +869,15 @@ pub(crate) const MAX_SOURCES_PER_HASH: usize = 200;
 pub(crate) const MAX_SEARCH_SESSIONS: usize = 16;
 
 pub(crate) fn insert_bounded_sources(
-    map: &mut HashMap<[u8; 16], Vec<(Ipv4Addr, u16)>>,
+    map: &mut FoundSourceCache,
     file_hash: [u8; 16],
     peers: &[(Ipv4Addr, u16)],
 ) -> u32 {
-    if !map.contains_key(&file_hash) && map.len() >= MAX_FOUND_SOURCE_HASHES {
-        if let Some(evict_key) = map.keys().next().copied() {
-            map.remove(&evict_key);
-        }
+    if !map.contains_key(&file_hash)
+        && map.len() >= MAX_FOUND_SOURCE_HASHES
+        && let Some(evict_key) = map.keys().next().copied()
+    {
+        map.remove(&evict_key);
     }
     let entry = map.entry(file_hash).or_default();
     for &p in peers {
@@ -2358,14 +2368,15 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                             let mut last_ui_sync = Instant::now();
                             let mut peer_bytes = 0u64;
                             let res = network::download_from_peer_shared(
-                                pip,
-                                pport,
-                                &nick_w,
-                                client_port,
-                                user_hash,
+                                SocketAddrV4::new(pip, pport),
+                                network::PeerDownloadSettings {
+                                    nick: &nick_w,
+                                    client_port,
+                                    user_hash,
+                                    max_download_kbps: max_dl_kbps,
+                                    proxy: proxy_w.as_ref(),
+                                },
                                 &rt_w.download_rate_limiter,
-                                max_dl_kbps,
-                                proxy_w.as_ref(),
                                 &sh,
                                 &cancel_w,
                                 |upd, cur_snap| {
@@ -2977,8 +2988,7 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
         }
         RpcRequest::DownloadAction { id, action } => {
             let mut should_spawn = false;
-            let mut deferred_delete: Option<(PathBuf, String, Option<PathBuf>, Arc<Mutex<()>>)> =
-                None;
+            let mut deferred_delete = None;
             {
                 let mut st = state_lock.lock().unwrap();
                 match action {
@@ -3034,16 +3044,18 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                             .iter()
                             .find(|d| d.id == id)
                             .map(|d| (d.file_hash, d.status.clone(), d.source_met_path.clone()));
-                        if let Some((h, status, met_path)) = removed_info {
-                            if status != DownloadStatus::Complete {
-                                if !st.cancelled_hashes.contains(&h) {
-                                    st.cancelled_hashes.push(h);
-                                }
-                                let temp_dir = PathBuf::from(&st.config.temp_dir);
-                                let hex = encode_hex_upper(&h);
-                                let task_lock = get_download_worker_lock(rt, id);
-                                deferred_delete = Some((temp_dir, hex, met_path, task_lock));
+                        if let Some((h, status, metadata_path)) = removed_info
+                            && status != DownloadStatus::Complete
+                        {
+                            if !st.cancelled_hashes.contains(&h) {
+                                st.cancelled_hashes.push(h);
                             }
+                            deferred_delete = Some(DownloadFilesToRemove {
+                                temp_dir: PathBuf::from(&st.config.temp_dir),
+                                hash_hex: encode_hex_upper(&h),
+                                metadata_path,
+                                worker_lock: get_download_worker_lock(rt, id),
+                            });
                         }
                         let removed_hash = st
                             .downloads
@@ -3063,14 +3075,20 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                     }
                 }
             }
-            if let Some((temp_dir, hex, met_path, task_lock)) = deferred_delete {
+            if let Some(DownloadFilesToRemove {
+                temp_dir,
+                hash_hex,
+                metadata_path,
+                worker_lock,
+            }) = deferred_delete
+            {
                 // Wait for any active download worker for this task to exit before deleting files
                 // so a final flush can never resurrect the deleted .rmdl / .rmpart.
-                let _guard = task_lock.lock().unwrap();
-                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmdl")));
-                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmdl.tmp")));
-                let _ = fs::remove_file(temp_dir.join(format!("{hex}.rmpart")));
-                if let Some(p) = met_path
+                let _guard = worker_lock.lock().unwrap();
+                let _ = fs::remove_file(temp_dir.join(format!("{hash_hex}.rmdl")));
+                let _ = fs::remove_file(temp_dir.join(format!("{hash_hex}.rmdl.tmp")));
+                let _ = fs::remove_file(temp_dir.join(format!("{hash_hex}.rmpart")));
+                if let Some(p) = metadata_path
                     && p.extension().and_then(|e| e.to_str()) == Some("rmdl")
                 {
                     let _ = fs::remove_file(p);
@@ -4014,7 +4032,7 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                     message: format!("Could not save rmule.toml: {err}"),
                 };
             }
-            st.config = config;
+            st.config = *config;
             st.push_log(
                 LogLevel::Success,
                 "Config",
