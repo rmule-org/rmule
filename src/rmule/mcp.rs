@@ -40,66 +40,131 @@ pub fn run_mcp_stdio(client: &IpcClient) -> io::Result<()> {
     Ok(())
 }
 
-/// Processes a single JSON-RPC 2.0 message line and returns an optional JSON-RPC response
-/// (`None` for notifications that have no `id`).
+/// Processes one JSON-RPC message, including batch requests.
 pub fn handle_jsonrpc_line(line: &str, client: &IpcClient) -> Option<Value> {
-    let req: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(e) => {
-            return Some(json!({
-                "jsonrpc": "2.0",
-                "id": Value::Null,
-                "error": { "code": -32700, "message": format!("Parse error: {e}") }
-            }));
+    match serde_json::from_str(line) {
+        Ok(Value::Array(batch)) if batch.is_empty() => {
+            Some(rpc_error(Value::Null, -32600, "Empty batch"))
         }
+        Ok(Value::Array(batch)) => {
+            let replies: Vec<_> = batch
+                .iter()
+                .filter_map(|request| handle_request(request, client))
+                .collect();
+            (!replies.is_empty()).then_some(Value::Array(replies))
+        }
+        Ok(request) => handle_request(&request, client),
+        Err(_) => Some(rpc_error(Value::Null, -32700, "Parse error")),
+    }
+}
+
+fn rpc_error(id: Value, code: i32, message: impl Into<String>) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message.into() } })
+}
+
+fn handle_request(request: &Value, client: &IpcClient) -> Option<Value> {
+    let id = request.get("id");
+    if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || id.is_some_and(|v| !v.is_null() && !v.is_number() && !v.is_string())
+    {
+        return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
+    }
+    let Some(method) = request.get("method").and_then(Value::as_str) else {
+        return Some(rpc_error(Value::Null, -32600, "Invalid Request"));
     };
 
-    let id = req.get("id").cloned();
-    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
-    let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+    let empty = json!({});
+    let params = request.get("params").unwrap_or(&empty);
+    let result = dispatch_method(method, params, client);
+    id.map(|id| match result {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err((code, message)) => rpc_error(id.clone(), code, message),
+    })
+}
 
-    // Notifications (no id) require no response per JSON-RPC 2.0
-    if id.is_none() || method.starts_with("notifications/") {
-        return None;
+fn dispatch_method(method: &str, params: &Value, client: &IpcClient) -> Result<Value, (i32, String)> {
+    let invalid = |message: &str| (-32602, message.to_owned());
+    if !params.is_object() || params.get("_meta").is_some_and(|meta| !meta.is_object()) {
+        return Err(invalid("Expected named parameters"));
     }
-    let id = id.unwrap_or(Value::Null);
 
-    let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
-            "capabilities": { "tools": {} },
-            "serverInfo": {
-                "name": "rmuled-mcp",
-                "version": env!("CARGO_PKG_VERSION")
+    match method {
+        "initialize" => {
+            let client_info = &params["clientInfo"];
+            if !params["protocolVersion"].is_string()
+                || !params["capabilities"].is_object()
+                || !client_info["name"].is_string()
+                || !client_info["version"].is_string()
+            {
+                return Err(invalid("Expected protocolVersion, capabilities, and clientInfo"));
             }
-        })),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            Ok(json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "rmuled-mcp", "version": env!("CARGO_PKG_VERSION") }
+            }))
+        }
+        "ping" | "notifications/initialized" => Ok(json!({})),
+        "tools/list" => {
+            if params.get("cursor").is_some() {
+                return Err(invalid("Invalid tools/list cursor"));
+            }
+            Ok(json!({ "tools": tool_definitions() }))
+        }
         "tools/call" => {
-            let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match call_tool(name, &args, client) {
-                Ok(text) => Ok(json!({
-                    "content": [{ "type": "text", "text": text }],
-                    "isError": false
-                })),
-                Err(err_text) => Ok(json!({
-                    "content": [{ "type": "text", "text": err_text }],
-                    "isError": true
-                })),
-            }
+            let name = params["name"].as_str().ok_or_else(|| invalid("Expected a tool name"))?;
+            let empty = json!({});
+            let args = params.get("arguments").unwrap_or(&empty);
+            validate_tool_args(name, args).map_err(|message| (-32602, message))?;
+            let (text, is_error) = match call_tool(name, args, client) {
+                Ok(text) => (text, false),
+                Err(text) => (text, true),
+            };
+            Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
         }
         _ => Err((-32601, format!("Method not found: {method}"))),
-    };
+    }
+}
 
-    Some(match result {
-        Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
-        Err((code, msg)) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": code, "message": msg }
-        }),
-    })
+fn validate_tool_args(name: &str, args: &Value) -> Result<(), String> {
+    let definition = tool_definitions()
+        .into_iter()
+        .find(|tool| tool["name"] == name)
+        .ok_or_else(|| format!("Unknown tool: {name}"))?;
+    let schema = &definition["inputSchema"];
+    let args = args.as_object().ok_or("Expected a tool arguments object")?;
+    if let Some(required) = schema["required"].as_array() {
+        for key in required.iter().filter_map(Value::as_str) {
+            if !args.contains_key(key) {
+                return Err(format!("Missing required argument: {key}"));
+            }
+        }
+    }
+    for (key, value) in args {
+        let property = &schema["properties"][key];
+        let valid_type = match property["type"].as_str() {
+            Some("string") => value.as_str().is_some_and(|s| !s.trim().is_empty()),
+            Some("integer") => value.as_u64().is_some_and(|n| {
+                n >= property["minimum"].as_u64().unwrap_or(0)
+                    && n <= property["maximum"].as_u64().unwrap_or(u64::MAX)
+            }),
+            _ => return Err(format!("Unknown argument: {key}")),
+        };
+        if !valid_type || property["enum"].as_array().is_some_and(|items| !items.contains(value)) {
+            return Err(format!("Invalid argument: {key}"));
+        }
+    }
+    match name {
+        "rmule_download" if args.contains_key("index") == args.contains_key("ed2k_link") => {
+            Err("Provide exactly one of index and ed2k_link".to_owned())
+        }
+        "rmule_transfers" if args.get("action").and_then(Value::as_str).unwrap_or("list") != "list"
+            && !args.contains_key("id") =>
+        {
+            Err("A download id is required for this action".to_owned())
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn tool_definitions() -> Vec<Value> {
@@ -144,7 +209,9 @@ pub fn tool_definitions() -> Vec<Value> {
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum number of results to return (default: 20)."
+                        "description": "Maximum number of results to return (default: 20).",
+                        "minimum": 1,
+                        "maximum": 100
                     }
                 },
                 "required": ["query"],
@@ -159,7 +226,9 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "index": {
                         "type": "integer",
-                        "description": "0-based result index from the latest rmule_search."
+                        "description": "0-based result index from the latest rmule_search.",
+                        "minimum": 0,
+                        "maximum": 299
                     },
                     "ed2k_link": {
                         "type": "string",
@@ -428,8 +497,8 @@ fn rpc_state(
             is_error,
             snapshot,
         }) => {
-            if is_error && let Some(ref m) = message {
-                return Err(m.clone());
+            if is_error {
+                return Err(message.unwrap_or_else(|| "Daemon rejected the request".to_owned()));
             }
             Ok((message, snapshot))
         }
@@ -444,10 +513,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_mcp_batch_omits_notifications_and_reports_invalid_entries() {
+        let client = IpcClient::default();
+        let reply = handle_jsonrpc_line(
+            r#"[
+                {"jsonrpc":"2.0","method":"notifications/initialized"},
+                {"jsonrpc":"2.0","id":"ping","method":"ping"},
+                {"jsonrpc":"2.0","id":null,"method":"missing"},
+                42,
+                {"jsonrpc":"1.0","id":3,"method":"ping"},
+                {"jsonrpc":"2.0","id":{},"method":"ping"}
+            ]"#,
+            &client,
+        )
+        .unwrap();
+        let replies = reply.as_array().unwrap();
+        assert_eq!(replies.len(), 5);
+        assert_eq!(replies[0], json!({"jsonrpc":"2.0","id":"ping","result":{}}));
+        assert!(replies[1]["id"].is_null());
+        assert_eq!(replies[1]["error"]["code"], -32601);
+        for invalid in &replies[2..] {
+            assert!(invalid["id"].is_null());
+            assert_eq!(invalid["error"]["code"], -32600);
+        }
+        assert_eq!(handle_jsonrpc_line("[]", &client).unwrap()["error"]["code"], -32600);
+        assert_eq!(handle_jsonrpc_line("[", &client).unwrap()["error"]["code"], -32700);
+        assert!(handle_jsonrpc_line(r#"[{"jsonrpc":"2.0","method":"ping"}]"#, &client).is_none());
+    }
+
+    #[test]
+    fn test_mcp_reports_invalid_params_without_contacting_daemon() {
+        let client = IpcClient::default();
+        for params in [
+            json!([]),
+            json!({"name": "missing"}),
+            json!({"name": "rmule_status", "arguments": {"extra": 1}}),
+            json!({"name": "rmule_search", "arguments": {"query": "ubuntu", "scope": "other"}}),
+            json!({"name": "rmule_search", "arguments": {"query": "ubuntu", "limit": 0}}),
+            json!({"name": "rmule_download", "arguments": {"index": 4_294_967_296u64}}),
+            json!({"name": "rmule_download", "arguments": {"index": 0, "ed2k_link": "file"}}),
+            json!({"name": "rmule_transfers", "arguments": {"action": "pause"}}),
+        ] {
+            let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params});
+            let reply = handle_jsonrpc_line(&request.to_string(), &client).unwrap();
+            assert_eq!(reply["error"]["code"], -32602, "{request}");
+        }
+    }
+
+    #[test]
     fn test_mcp_jsonrpc_initialize_and_tools_list() {
         let client = IpcClient::default();
 
-        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let init_req = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#;
         let init_res = handle_jsonrpc_line(init_req, &client).expect("init response");
         assert_eq!(init_res["id"], 1);
         assert_eq!(init_res["result"]["serverInfo"]["name"], "rmuled-mcp");
