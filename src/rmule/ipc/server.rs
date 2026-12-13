@@ -1332,6 +1332,7 @@ fn spawn_live_ed2k_session(
                                 network::ServerTcpEvent::IdChange {
                                     client_id,
                                     is_high_id,
+                                    ..
                                 } => {
                                     if let Ok(mut st) = rt.state.lock() {
                                         let kind = if is_high_id { "HighID" } else { "LowID" };
@@ -1614,8 +1615,12 @@ fn connect_single_server(id: u64, rt: &Arc<DaemonRuntime>) -> Option<(bool, Stri
                 if !st.shared_files.is_empty()
                     && let Ok(mut tx) = stream.try_clone()
                 {
-                    let offer =
-                        network::build_offer_files_packet(&st.shared_files, st.config.tcp_port);
+                    let offer = network::build_offer_files_packet(
+                        &st.shared_files,
+                        cid,
+                        st.config.tcp_port,
+                        res.tcp_flags,
+                    );
                     let _ = tx.write_all(&offer);
                 }
                 spawn_live_ed2k_session(id, name, stream, my_gen, rt.clone());
