@@ -3648,7 +3648,7 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                     let (ed2k_connected, servers) = {
                         let st = state_lock.lock().unwrap();
                         (
-                            st.ed2k_state == ConnectionState::Connected,
+                            st.config.connect_ed2k && st.ed2k_state == ConnectionState::Connected,
                             st.servers
                                 .iter()
                                 .filter(|s| !st.is_server_ip_blocked(s.ip))

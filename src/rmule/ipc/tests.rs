@@ -717,6 +717,15 @@ fn test_inbound_p2p_connection_cap_and_slot_release() {
 }
 
 #[test]
+fn test_source_discovery_respects_ed2k_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = super::server::DaemonState::new(dir.path().to_owned());
+    assert!(!super::server::source_discovery_servers(&state).is_empty());
+    state.config.connect_ed2k = false;
+    assert!(super::server::source_discovery_servers(&state).is_empty());
+}
+
+#[test]
 fn test_ipfilter_enforcement_level_and_dedup() {
     use crate::rmule::model::{IpFilterRule, dedup_ip_filter_rules, is_ip_blocked};
     use std::net::Ipv4Addr;
