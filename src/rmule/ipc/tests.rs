@@ -971,7 +971,7 @@ fn test_concurrent_ensure_server_connected_establishes_single_session() {
         shutdown: Arc::new(AtomicBool::new(false)),
         session_gen: Arc::new(AtomicU64::new(0)),
         server_tx: Arc::new(Mutex::new(None)),
-        active_local_search_id: Arc::new(AtomicU64::new(0)),
+        local_search_queue: Mutex::new(super::server::LocalSearchQueue::default()),
         search_cancels: Arc::new(Mutex::new(HashMap::new())),
         download_cancels: Arc::new(Mutex::new(HashMap::new())),
         download_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -1009,6 +1009,120 @@ fn test_concurrent_ensure_server_connected_establishes_single_session() {
     rt.shutdown.store(true, Ordering::Release);
     stop_srv.store(true, Ordering::Release);
     let _ = srv_handle.join();
+}
+
+#[test]
+fn test_tcp_searches_keep_replies_on_their_own_session() {
+    use crate::rmule::model::SearchScope;
+    use std::io::{Read, Write};
+    use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+    fn read_frame(stream: &mut TcpStream, opcode: u8) -> Vec<u8> {
+        let mut header = [0; 5];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(header[0], 0xE3);
+        let len = u32::from_le_bytes(header[1..].try_into().unwrap()) as usize;
+        assert!((1..=512).contains(&len));
+        let mut body = vec![0; len];
+        stream.read_exact(&mut body).unwrap();
+        assert_eq!(body[0], opcode);
+        body
+    }
+    fn reply(stream: &mut TcpStream, name: u8) {
+        let mut payload = vec![1, 0, 0, 0];
+        payload.extend_from_slice(&[name; 16]);
+        payload.extend_from_slice(&[0; 6]);
+        payload.extend_from_slice(&[2, 0, 0, 0, 0x91, 0x01, name, 0x89, 0x02, 1]);
+        let mut frame = vec![0xE3];
+        frame.extend_from_slice(&((payload.len() + 1) as u32).to_le_bytes());
+        frame.push(0x33);
+        frame.extend_from_slice(&payload);
+        stream.write_all(&frame).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let accept = || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("accept eD2K session: {e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        read_frame(&mut stream, 0x01);
+        stream.write_all(&[
+            0xE3, 5, 0, 0, 0, 0x40, 1, 0, 0, 2,
+            0xE3, 9, 0, 0, 0, 0x34, 1, 0, 0, 0, 2, 0, 0, 0,
+        ]).unwrap();
+        stream
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let endpoint = tmp.path().join("search.sock");
+    let config = tmp.path().join("cfg");
+    let mut state = super::server::DaemonState::new(config.clone());
+    state.config.tcp_port = 0;
+    state.config.temp_dir = tmp.path().join("temp").display().to_string();
+    state.servers.truncate(1);
+    state.servers[0].ip = Ipv4Addr::LOCALHOST;
+    state.servers[0].port = listener.local_addr().unwrap().port();
+    state.persist_state_best_effort();
+    state.persist_config_best_effort();
+    let server = DaemonServer::new(endpoint.clone(), config);
+    let handle = std::thread::spawn(move || server.run_forever());
+    let client = IpcClient::new(endpoint);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while client.call(RpcRequest::Ping).is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let search = |query: &str| {
+        let RpcResponse::State { snapshot, .. } = client.call(RpcRequest::StartSearch {
+            query: query.to_owned(), file_type: "All".to_owned(), scope: SearchScope::LocalServer,
+        }).unwrap() else { panic!("expected search state") };
+        snapshot.searches.iter().find(|s| s.query == query).unwrap().id
+    };
+
+    let first = search("a");
+    let mut stream = accept();
+    assert_eq!(read_frame(&mut stream, 0x16).last(), Some(&b'a'));
+    let second = search("b");
+    stream.set_read_timeout(Some(Duration::from_millis(150))).unwrap();
+    let mut byte = [0];
+    let err = stream.read(&mut byte).unwrap_err();
+    assert!(matches!(err.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock));
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    reply(&mut stream, b'a');
+    assert_eq!(read_frame(&mut stream, 0x16).last(), Some(&b'b'));
+    client.call(RpcRequest::StopSearch { search_id: second }).unwrap();
+
+    let third = search("c");
+    assert_eq!(stream.read(&mut byte).unwrap(), 0);
+    let mut next_stream = accept();
+    assert_eq!(read_frame(&mut next_stream, 0x16).last(), Some(&b'c'));
+    reply(&mut next_stream, b'c');
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let RpcResponse::State { snapshot, .. } = client.call(RpcRequest::GetState).unwrap()
+        else { panic!("expected search state") };
+        let session = |id| snapshot.searches.iter().find(|s| s.id == id).unwrap();
+        if !session(third).in_progress {
+            assert_eq!(session(first).results[0].file_name, "a");
+            assert!(session(second).results.is_empty());
+            assert_eq!(session(third).results[0].file_name, "c");
+            break;
+        }
+        assert!(Instant::now() < deadline, "search did not finish");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    client.call(RpcRequest::Shutdown).unwrap();
+    handle.join().unwrap().unwrap();
 }
 
 #[test]

@@ -27,9 +27,10 @@ use serde::de::DeserializeOwned;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -557,12 +558,30 @@ impl DaemonState {
     }
 }
 
+pub(crate) struct LiveServer {
+    stream: TcpStream,
+    generation: u64,
+    search_reply: Option<SyncSender<Vec<SearchResult>>>,
+}
+
+struct LocalSearchJob {
+    id: u64,
+    packet: Vec<u8>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+pub(crate) struct LocalSearchQueue {
+    jobs: VecDeque<LocalSearchJob>,
+    running: bool,
+}
+
 pub struct DaemonRuntime {
     pub state: Arc<Mutex<DaemonState>>,
     pub shutdown: Arc<AtomicBool>,
     pub session_gen: Arc<AtomicU64>,
-    pub server_tx: Arc<Mutex<Option<TcpStream>>>,
-    pub active_local_search_id: Arc<AtomicU64>,
+    pub(crate) server_tx: Arc<Mutex<Option<LiveServer>>>,
+    pub(crate) local_search_queue: Mutex<LocalSearchQueue>,
     pub search_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub download_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub download_locks: Arc<Mutex<HashMap<u64, Arc<Mutex<()>>>>>,
@@ -587,7 +606,7 @@ impl DaemonServer {
                 shutdown: Arc::new(AtomicBool::new(false)),
                 session_gen: Arc::new(AtomicU64::new(0)),
                 server_tx: Arc::new(Mutex::new(None)),
-                active_local_search_id: Arc::new(AtomicU64::new(0)),
+                local_search_queue: Mutex::new(LocalSearchQueue::default()),
                 search_cancels: Arc::new(Mutex::new(HashMap::new())),
                 download_cancels: Arc::new(Mutex::new(HashMap::new())),
                 download_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -1093,6 +1112,137 @@ fn merge_search_results(session: &mut SearchSession, incoming: Vec<SearchResult>
     }
 }
 
+fn retire_live_server(rt: &DaemonRuntime, generation: u64) {
+    let mut st = rt.state.lock().unwrap();
+    let mut tx = rt.server_tx.lock().unwrap();
+    if tx.as_ref().is_none_or(|server| server.generation != generation) {
+        return;
+    }
+    if let Some(server) = tx.take() {
+        let _ = server.stream.shutdown(Shutdown::Both);
+    }
+    if rt.session_gen.load(Ordering::Acquire) == generation {
+        st.connected_server_id = None;
+        st.ed2k_state = ConnectionState::Disconnected;
+        st.client_id_label = "Disconnected".to_string();
+        for server in &mut st.servers {
+            server.connected = false;
+        }
+        st.touch();
+    }
+}
+
+fn queue_local_search(rt: &Arc<DaemonRuntime>, job: LocalSearchJob) {
+    let mut queue = rt.local_search_queue.lock().unwrap();
+    queue.jobs.retain(|job| !job.cancel.load(Ordering::Acquire));
+    queue.jobs.push_back(job);
+    if queue.running {
+        return;
+    }
+    queue.running = true;
+    let runtime = rt.clone();
+    if let Err(e) = std::thread::Builder::new().spawn(move || {
+        loop {
+            let job = {
+                let mut queue = runtime.local_search_queue.lock().unwrap();
+                let Some(job) = queue.jobs.pop_front() else {
+                    queue.running = false;
+                    break;
+                };
+                job
+            };
+            run_local_search(&runtime, &job);
+            runtime.search_cancels.lock().unwrap().remove(&job.id);
+        }
+    }) {
+        queue.running = false;
+        for job in queue.jobs.drain(..) {
+            rt.search_cancels.lock().unwrap().remove(&job.id);
+            finish_local_search(rt, job.id, None, format!("Could not start server search: {e}"));
+        }
+    }
+}
+
+fn finish_local_search(
+    rt: &DaemonRuntime,
+    id: u64,
+    results: Option<Vec<SearchResult>>,
+    status: String,
+) {
+    let mut st = rt.state.lock().unwrap();
+    if let Some(session) = st.searches.iter_mut().find(|s| s.id == id && s.in_progress) {
+        if let Some(results) = results {
+            merge_search_results(session, results);
+        }
+        session.in_progress = false;
+        session.progress = 100;
+        session.status_text = status;
+        st.touch();
+    }
+}
+
+fn run_local_search(rt: &Arc<DaemonRuntime>, job: &LocalSearchJob) {
+    let cancelled = || job.cancel.load(Ordering::Acquire) || rt.shutdown.load(Ordering::Acquire);
+    if cancelled() {
+        return;
+    }
+    if !ensure_server_connected_for_work(rt) {
+        finish_local_search(rt, job.id, None, "Could not connect to an eD2K server.".to_owned());
+        return;
+    }
+    if cancelled() {
+        return;
+    }
+    let (reply, receiver) = mpsc::sync_channel(1);
+    let sent = {
+        let mut tx = rt.server_tx.lock().unwrap();
+        tx.as_mut()
+            .filter(|server| server.generation == rt.session_gen.load(Ordering::Acquire))
+            .map(|server| {
+                server.search_reply = Some(reply);
+                (server.generation, server.stream.write_all(&job.packet))
+            })
+    };
+    let Some((generation, result)) = sent else {
+        finish_local_search(rt, job.id, None, "eD2K server disconnected.".to_owned());
+        return;
+    };
+    if result.is_err() {
+        retire_live_server(rt, generation);
+        finish_local_search(rt, job.id, None, "Could not send server search.".to_owned());
+        return;
+    }
+
+    {
+        let mut st = rt.state.lock().unwrap();
+        if let Some(session) = st.searches.iter_mut().find(|s| s.id == job.id && s.in_progress) {
+            session.progress = 35;
+            session.status_text = "Waiting for server search response...".to_owned();
+            st.touch();
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !cancelled() && Instant::now() < deadline {
+        match receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(results) => {
+                if !cancelled() {
+                    let status = format!("Server returned {} result(s).", results.len());
+                    finish_local_search(rt, job.id, Some(results), status);
+                }
+                return;
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                finish_local_search(rt, job.id, None, "eD2K server disconnected.".to_owned());
+                return;
+            }
+        }
+    }
+    // A reply to this abandoned request has no identifier. It cannot share the next request's stream.
+    retire_live_server(rt, generation);
+    finish_local_search(rt, job.id, None, "Server search timed out.".to_owned());
+}
+
 fn spawn_live_ed2k_session(
     server_id: u64,
     server_name: String,
@@ -1103,7 +1253,7 @@ fn spawn_live_ed2k_session(
     if let Ok(cloned) = stream.try_clone()
         && let Ok(mut tx) = rt.server_tx.lock()
     {
-        *tx = Some(cloned);
+        *tx = Some(LiveServer { stream: cloned, generation: my_gen, search_reply: None });
     }
 
     std::thread::spawn(move || {
@@ -1115,26 +1265,7 @@ fn spawn_live_ed2k_session(
         {
             match stream.read(&mut buf) {
                 Ok(0) => {
-                    if rt.session_gen.load(Ordering::Acquire) == my_gen {
-                        if let Ok(mut tx) = rt.server_tx.lock() {
-                            *tx = None;
-                        }
-                        if let Ok(mut st) = rt.state.lock()
-                            && st.connected_server_id == Some(server_id)
-                        {
-                            for s in &mut st.servers {
-                                s.connected = false;
-                            }
-                            st.connected_server_id = None;
-                            st.ed2k_state = ConnectionState::Disconnected;
-                            st.client_id_label = "Disconnected".to_string();
-                            st.push_log(
-                                LogLevel::Warning,
-                                "eD2K",
-                                format!("Server {server_name} closed TCP connection."),
-                            );
-                        }
-                    }
+                    retire_live_server(&rt, my_gen);
                     break;
                 }
                 Ok(n) => {
@@ -1171,20 +1302,12 @@ fn spawn_live_ed2k_session(
                                     for r in &mut results {
                                         r.origin = server_name.clone();
                                     }
-                                    let active_sid =
-                                        rt.active_local_search_id.load(Ordering::Acquire);
-                                    if active_sid != 0
-                                        && let Ok(mut st) = rt.state.lock()
-                                        && let Some(sess) =
-                                            st.searches.iter_mut().find(|s| s.id == active_sid)
+                                    if let Ok(mut tx) = rt.server_tx.lock()
+                                        && let Some(server) = tx.as_mut()
+                                        && server.generation == my_gen
+                                        && let Some(reply) = server.search_reply.take()
                                     {
-                                        merge_search_results(sess, results);
-                                        sess.progress = 100;
-                                        sess.in_progress = false;
-                                        sess.status_text = format!(
-                                            "{server_name} returned {} result(s).",
-                                            sess.results.len()
-                                        );
+                                        let _ = reply.try_send(results);
                                     }
                                 }
                                 network::ServerTcpEvent::FoundSources {
@@ -1210,7 +1333,7 @@ fn spawn_live_ed2k_session(
                                         for low_id in low_id_sources.into_iter().take(8) {
                                             let pkt =
                                                 network::build_callback_request_packet(low_id);
-                                            let _ = tx.write_all(&pkt);
+                                            let _ = tx.stream.write_all(&pkt);
                                         }
                                     }
                                     if let Ok(mut st) = rt.state.lock()
@@ -1340,7 +1463,10 @@ fn spawn_live_ed2k_session(
                 {
                     continue;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    retire_live_server(&rt, my_gen);
+                    break;
+                }
             }
         }
     });
@@ -1388,6 +1514,9 @@ fn connect_single_server(id: u64, rt: &Arc<DaemonRuntime>) -> Option<(bool, Stri
     );
 
     let mut st = rt.state.lock().unwrap();
+    if rt.session_gen.load(Ordering::Acquire) != my_gen || rt.shutdown.load(Ordering::Acquire) {
+        return Some((false, "Server connection superseded.".to_owned()));
+    }
     for s in &mut st.servers {
         s.connected = false;
     }
@@ -1934,7 +2063,7 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                     && let Some(ref mut tx) = *tx_guard
                 {
                     let pkt = network::build_get_sources_packet(&file_hash, file_size);
-                    let _ = tx.write_all(&pkt);
+                    let _ = tx.stream.write_all(&pkt);
                 }
 
                 let udp_peers = network::query_udp_sources(&cur_servers, &file_hash, file_size);
@@ -3379,105 +3508,9 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                 }
                 SearchScope::LocalServer => {
                     let cancel = Arc::new(AtomicBool::new(false));
-                    if let Ok(mut map) = rt.search_cancels.lock() {
-                        map.insert(search_id, cancel.clone());
-                    }
-                    let rt_bg = rt.clone();
-                    let q_bg = trimmed.clone();
-                    let ft_bg = file_type.clone();
-                    std::thread::spawn(move || {
-                        if let Ok(mut st) = rt_bg.state.lock()
-                            && let Some(sess) = st.searches.iter_mut().find(|s| s.id == search_id)
-                        {
-                            sess.progress = 15;
-                            sess.status_text = "Connecting to eD2K server...".to_string();
-                        }
-                        if !ensure_server_connected_for_work(&rt_bg) {
-                            if let Ok(mut st) = rt_bg.state.lock()
-                                && let Some(sess) =
-                                    st.searches.iter_mut().find(|s| s.id == search_id)
-                            {
-                                sess.progress = 100;
-                                sess.in_progress = false;
-                                sess.status_text =
-                                    "Could not connect to an eD2K server.".to_string();
-                            }
-                            return;
-                        }
-
-                        rt_bg
-                            .active_local_search_id
-                            .store(search_id, Ordering::Release);
-                        let pkt = network::build_tcp_search_packet(&q_bg, &ft_bg);
-                        let sent_ok = rt_bg
-                            .server_tx
-                            .lock()
-                            .ok()
-                            .and_then(|mut g| g.as_mut().map(|tx| tx.write_all(&pkt).is_ok()))
-                            .unwrap_or(false);
-
-                        if !sent_ok {
-                            if let Ok(mut st) = rt_bg.state.lock()
-                                && let Some(sess) =
-                                    st.searches.iter_mut().find(|s| s.id == search_id)
-                            {
-                                sess.progress = 100;
-                                sess.in_progress = false;
-                                sess.status_text =
-                                    "Failed sending OP_SEARCHREQUEST to server.".to_string();
-                            }
-                            return;
-                        }
-
-                        if let Ok(mut st) = rt_bg.state.lock()
-                            && let Some(sess) = st.searches.iter_mut().find(|s| s.id == search_id)
-                        {
-                            sess.progress = 35;
-                            sess.status_text = "Waiting for server OP_SEARCHRESULT...".to_string();
-                        }
-
-                        let start = Instant::now();
-                        let max_wait = Duration::from_secs(5);
-                        while start.elapsed() < max_wait
-                            && !cancel.load(Ordering::Acquire)
-                            && !rt_bg.shutdown.load(Ordering::Acquire)
-                        {
-                            std::thread::sleep(Duration::from_millis(200));
-                            let mut done = false;
-                            if let Ok(mut st) = rt_bg.state.lock() {
-                                if let Some(sess) =
-                                    st.searches.iter_mut().find(|s| s.id == search_id)
-                                {
-                                    if !sess.in_progress {
-                                        done = true;
-                                    } else {
-                                        let ratio = (start.elapsed().as_secs_f32()
-                                            / max_wait.as_secs_f32())
-                                        .clamp(0.0, 1.0);
-                                        sess.progress = (35.0 + ratio * 60.0) as u8;
-                                    }
-                                } else {
-                                    done = true;
-                                }
-                            }
-                            if done {
-                                break;
-                            }
-                        }
-
-                        if let Ok(mut st) = rt_bg.state.lock()
-                            && let Some(sess) = st.searches.iter_mut().find(|s| s.id == search_id)
-                            && sess.in_progress
-                        {
-                            sess.progress = 100;
-                            sess.in_progress = false;
-                            sess.status_text = if cancel.load(Ordering::Acquire) {
-                                "Search stopped.".to_string()
-                            } else {
-                                format!("Server search complete: {} result(s).", sess.results.len())
-                            };
-                        }
-                    });
+                    rt.search_cancels.lock().unwrap().insert(search_id, cancel.clone());
+                    let packet = network::build_tcp_search_packet(&trimmed, &file_type);
+                    queue_local_search(rt, LocalSearchJob { id: search_id, packet, cancel });
                     let st = state_lock.lock().unwrap();
                     RpcResponse::State {
                         message: Some(format!("Started Local Server search for \"{trimmed}\"")),
@@ -3636,9 +3669,6 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
             {
                 flag.store(true, Ordering::Release);
             }
-            if rt.active_local_search_id.load(Ordering::Acquire) == search_id {
-                rt.active_local_search_id.store(0, Ordering::Release);
-            }
             let mut st = state_lock.lock().unwrap();
             st.searches.retain(|s| s.id != search_id);
             RpcResponse::State {
@@ -3654,7 +3684,6 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                 }
                 map.clear();
             }
-            rt.active_local_search_id.store(0, Ordering::Release);
             let mut st = state_lock.lock().unwrap();
             st.searches.clear();
             RpcResponse::State {
