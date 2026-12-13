@@ -611,18 +611,7 @@ impl RMuleApp {
             self.selected_friend_id = self.friends.first().map(|f| f.id);
         }
 
-        let needs_poll = self.search_sessions.iter().any(|s| s.in_progress)
-            || self
-                .downloads
-                .iter()
-                .any(|d| d.status == DownloadStatus::Downloading)
-            || !self.uploads.is_empty()
-            || self.ed2k_state == ConnectionState::Connecting
-            || self.kad_state == ConnectionState::Connecting
-            || self.active_tab == NavTab::Statistics;
-        if needs_poll {
-            self.ensure_live_poll(window, cx);
-        }
+        self.ensure_live_poll(window, cx);
     }
 
     pub fn ensure_live_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {

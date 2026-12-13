@@ -1885,6 +1885,7 @@ fn spawn_stats_sampler(rt: Arc<DaemonRuntime>) {
                     .map(|d| d.sources_active)
                     .sum::<u32>()
                     .saturating_add(st.uploads.len() as u32);
+                st.touch();
                 st.stat_history.push(StatSample {
                     dl_bps,
                     ul_bps,
