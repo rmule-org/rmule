@@ -904,6 +904,109 @@ mod tests {
     use super::*;
 
     #[test]
+    fn loopback_kad_bootstrap_keyword_lookup_and_source_lookup() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let id = [0x61; 16];
+        let seed = KadNode {
+            kad_id: id,
+            ip: Ipv4Addr::LOCALHOST,
+            udp_port: port,
+            tcp_port: 4662,
+            kad_version: 8,
+            udp_key: 0,
+            udp_key_ip: Ipv4Addr::UNSPECIFIED,
+            verified: false,
+        };
+        let node = std::thread::spawn(move || {
+            let mut request = [0u8; 1024];
+            let mut completed = false;
+            while !completed {
+                let (len, peer) = socket.recv_from(&mut request).unwrap();
+                assert_eq!(request[0], 0xe4);
+                let mut reply = vec![0xe4];
+                match request[1] {
+                    0x01 => {
+                        assert_eq!(len, 2);
+                        reply.push(0x09);
+                        reply.extend_from_slice(&id);
+                        reply.extend_from_slice(&4662u16.to_le_bytes());
+                        reply.extend_from_slice(&[8, 0, 0]);
+                    }
+                    0x21 => {
+                        assert_eq!(len, 35);
+                        assert_eq!(request[19..35], id);
+                        reply.push(0x29);
+                        reply.extend_from_slice(&request[3..19]);
+                        reply.push(0); // no further contacts
+                    }
+                    0x33 => {
+                        reply.push(0x3b);
+                        reply.extend_from_slice(&id);
+                        reply.extend_from_slice(&request[2..18]);
+                        reply.extend_from_slice(&2u16.to_le_bytes());
+                        for (hash, name) in [([1; 16], "sample document.txt"), ([2; 16], "sample.jpg")]
+                        {
+                            reply.extend_from_slice(&hash);
+                            reply.push(3);
+                            reply.extend_from_slice(&[0x02, 1, 0, 0x01]);
+                            reply.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                            reply.extend_from_slice(name.as_bytes());
+                            reply.extend_from_slice(&[0x0b, 1, 0, 0x02]);
+                            reply.extend_from_slice(&4096u64.to_le_bytes());
+                            reply.extend_from_slice(&[0x08, 1, 0, 0x15, 5, 0]);
+                        }
+                    }
+                    0x34 => {
+                        assert_eq!(&request[20..28], &4096u64.to_le_bytes());
+                        reply.push(0x3b);
+                        reply.extend_from_slice(&id);
+                        reply.extend_from_slice(&request[2..18]);
+                        reply.extend_from_slice(&2u16.to_le_bytes());
+                        for hash in [[0x11; 16], [0x22; 16]] {
+                            reply.extend_from_slice(&hash);
+                            reply.extend_from_slice(&[
+                                2, 0x03, 1, 0, 0xfe, 55, 113, 0, 203, 0x08, 1, 0, 0xfd, 0x36, 0x12,
+                            ]);
+                        }
+                        completed = true;
+                    }
+                    opcode => panic!("unexpected Kad opcode {opcode:x}"),
+                }
+                socket.send_to(&reply, peer).unwrap();
+            }
+        });
+
+        let bootstrap = bootstrap_kad2(std::slice::from_ref(&seed));
+        assert_eq!(bootstrap.live_responders, 1);
+        assert!(bootstrap.discovered_nodes[0].verified);
+        assert_eq!(bootstrap.discovered_nodes[0].udp_port, port);
+        let cancel = AtomicBool::new(false);
+        let mut matches = Vec::new();
+        let mut progress = 0;
+        run_kad2_keyword_search(
+            &bootstrap.discovered_nodes,
+            "sample document",
+            "All",
+            &cancel,
+            |pct, _, batch| {
+                progress = pct;
+                matches.extend(batch);
+            },
+        );
+        assert_eq!(progress, 100);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].file_name, "sample document.txt");
+        assert_eq!(matches[0].file_size, 4096);
+        let sources = query_kad2_sources(&[seed], &[1; 16], 4096, &cancel);
+        assert_eq!(sources, [(Ipv4Addr::new(203, 0, 113, 55), 4662)]);
+        node.join().unwrap();
+    }
+
+    #[test]
     fn test_kad_result_rejects_blob_longer_than_remaining_packet() {
         // One result with a single BLOB tag and no payload bytes.
         let mut body = [0u8; 59];
