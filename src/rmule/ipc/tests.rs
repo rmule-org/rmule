@@ -60,14 +60,16 @@ fn test_historical_share_is_published_only_after_download_completes() {
     let dir = tempfile::tempdir().unwrap();
     emule::generate_sample_emule_dir(dir.path()).unwrap();
     let mut state = super::server::DaemonState::new(dir.path().join("cfg"));
-    state.apply_imported(emule::import_single_file(&dir.path().join("known.met"), 1));
-    assert!(!state.shared_files.is_empty());
+    let imported = emule::import_single_file(&dir.path().join("Temp/001.part.met"), 1);
+    let snap = RmdlSnapshot::from_download_item(&imported.downloads[0], false);
+    state.register_completed_share(&snap, dir.path().join("historical.bin"));
+    state.shared_files[0].file_path = None;
+    state.persist_state_best_effort();
+
+    let mut state = super::server::DaemonState::new(dir.path().join("cfg"));
+    let existing_id = state.shared_files[0].id;
     assert!(state.publishable_shared_files().is_empty());
 
-    let mut imported = emule::import_single_file(&dir.path().join("Temp/001.part.met"), 1);
-    let existing_id = state.shared_files[0].id;
-    imported.downloads[0].file_hash = state.shared_files[0].file_hash;
-    let snap = RmdlSnapshot::from_download_item(&imported.downloads[0], false);
     let path = dir.path().join("downloaded.bin");
     std::fs::write(&path, b"download").unwrap();
     state.register_completed_share(&snap, path.clone());
@@ -124,10 +126,10 @@ fn test_daemon_ipc_full_lifecycle_and_reconnect_persistence() {
             assert!(!is_error);
             assert!(snapshot.servers.len() >= 10); // built-in defaults + imported
             assert_eq!(snapshot.downloads.len(), 3);
-            assert_eq!(snapshot.shared_files.len(), 3);
+            assert!(snapshot.shared_files.is_empty());
             assert!(snapshot.kad_nodes.len() >= 200); // built-in nodes.dat + imported
             assert_eq!(snapshot.credits.len(), 3);
-            assert_eq!(snapshot.aich_hashsets.len(), 2);
+            assert!(snapshot.aich_hashsets.is_empty());
             assert_eq!(snapshot.cancelled_hashes.len(), 2);
             assert!(snapshot.identity.is_some());
             snapshot.downloads[0].id

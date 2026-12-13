@@ -557,7 +557,7 @@ impl ClientCredit {
     }
 }
 
-/// AICH hashset entry imported from aMule/eMule `known2_64.met`.
+/// AICH hashset entry retained in existing daemon state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AichHashSetEntry {
     pub master_hash_sha1: [u8; 20],
@@ -869,6 +869,7 @@ pub struct ImportReport {
     pub config_loaded: bool,
     pub servers_imported: usize,
     pub downloads_imported: usize,
+    // Legacy fields retained for older RPC clients.
     pub known_files_imported: usize,
     pub kad_nodes_imported: usize,
     pub friends_imported: usize,
@@ -891,11 +892,9 @@ impl ImportReport {
         self.servers_imported
             + self.static_servers_imported
             + self.downloads_imported
-            + self.known_files_imported
             + self.kad_nodes_imported
             + self.friends_imported
             + self.credits_imported
-            + self.aich_sets_imported
             + self.cancelled_imported
             + self.categories_imported
             + self.shared_dirs_imported
@@ -908,12 +907,10 @@ impl ImportReport {
 
     pub fn summary_line(&self) -> String {
         format!(
-            "Imported {} servers ({} static), {} downloads, {} known, {} AICH, {} Kad, {} credits, {} cancelled, {} friends, {} categories, {} IP rules (config: {}, id: {})",
+            "Imported {} servers ({} static), {} downloads, {} Kad, {} credits, {} cancelled, {} friends, {} categories, {} IP rules (config: {}, id: {})",
             self.servers_imported,
             self.static_servers_imported,
             self.downloads_imported,
-            self.known_files_imported,
-            self.aich_sets_imported,
             self.kad_nodes_imported,
             self.credits_imported,
             self.cancelled_imported,

@@ -289,15 +289,6 @@ impl DaemonState {
             }
         }
 
-        let mut existing_shared: HashSet<[u8; 16]> =
-            self.shared_files.iter().map(|f| f.file_hash).collect();
-        for mut sf in data.known_files {
-            if existing_shared.insert(sf.file_hash) {
-                sf.id = self.alloc_id();
-                self.shared_files.push(sf);
-            }
-        }
-
         let mut existing_kad: HashSet<[u8; 16]> =
             self.kad_nodes.iter().map(|n| n.kad_id).collect();
         for node in data.kad_nodes {
@@ -311,17 +302,6 @@ impl DaemonState {
         for cred in data.credits {
             if existing_credits.insert(cred.user_hash) {
                 self.credits.push(cred);
-            }
-        }
-
-        let mut existing_aich: HashSet<[u8; 20]> = self
-            .aich_hashsets
-            .iter()
-            .map(|a| a.master_hash_sha1)
-            .collect();
-        for aich in data.aich_hashsets {
-            if existing_aich.insert(aich.master_hash_sha1) {
-                self.aich_hashsets.push(aich);
             }
         }
 

@@ -38,7 +38,7 @@ impl RMuleApp {
                             )
                             .when(!self.aich_hashsets.is_empty(), |row| {
                                 row.child(Tag::info().small().child(format!(
-                                    "AICH Sets (known2_64.met): {}",
+                                    "AICH Sets: {}",
                                     self.aich_hashsets.len()
                                 )))
                             }),
@@ -54,16 +54,6 @@ impl RMuleApp {
                                     .label("Add & Hash Local File (MD4/eD2K)")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.add_local_shared_file(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("btn-import-known-met")
-                                    .small()
-                                    .secondary()
-                                    .icon(Icon::new(IconName::FolderOpen))
-                                    .label("Import known.met")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.browse_import_files(window, cx);
                                     })),
                             ),
                     ),
@@ -122,7 +112,7 @@ impl RMuleApp {
                                         .p_8()
                                         .text_sm()
                                         .text_color(theme.muted_foreground)
-                                        .child("No shared files in rMule yet. Click 'Add & Hash Local File' to compute an eD2K MD4 hash, or import known.met via Import (aMule/eMule)."),
+                                        .child("No shared files in rMule yet. Click 'Add & Hash Local File' to compute an eD2K MD4 hash."),
                                 )
                             })
                             .children(files.into_iter().map(|sf| {

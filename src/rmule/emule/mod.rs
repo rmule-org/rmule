@@ -7,8 +7,6 @@ pub mod cancelled_met;
 pub mod clients_met;
 pub mod friends_met;
 pub mod identity;
-pub mod known2_met;
-pub mod known_met;
 pub mod nodes_dat;
 pub mod part_met;
 pub mod server_met;
@@ -21,9 +19,9 @@ mod tests;
 use crate::rmule::config;
 use crate::rmule::ed2k;
 use crate::rmule::model::{
-    AichHashSetEntry, ClientCredit, ClientIdentity, DownloadCategory, DownloadItem,
+    ClientCredit, ClientIdentity, DownloadCategory, DownloadItem,
     DownloadStatus, ED2K_CHUNK_SIZE, FriendEntry, GapRange, ImportReport, IpFilterRule, KadNode,
-    Priority, RMuleConfig, ServerEntry, SharedFile, infer_file_type,
+    Priority, RMuleConfig, ServerEntry, infer_file_type,
 };
 use std::fs;
 use std::io;
@@ -37,8 +35,6 @@ pub struct ImportedEmuleData {
     pub categories: Vec<DownloadCategory>,
     pub servers: Vec<ServerEntry>,
     pub downloads: Vec<DownloadItem>,
-    pub known_files: Vec<SharedFile>,
-    pub aich_hashsets: Vec<AichHashSetEntry>,
     pub kad_nodes: Vec<KadNode>,
     pub credits: Vec<ClientCredit>,
     pub cancelled_hashes: Vec<[u8; 16]>,
@@ -113,29 +109,6 @@ pub fn import_emule_directory(dir: &Path, next_id: u64) -> ImportedEmuleData {
         data.report
             .files_processed
             .push("staticservers.dat".to_string());
-    }
-
-    // 3. known.met
-    let known_met_path = dir.join("known.met");
-    if known_met_path.is_file() {
-        match fs::read(&known_met_path) {
-            Ok(bytes) => match known_met::parse_known_met(&bytes, id_cursor) {
-                Ok(files) => {
-                    id_cursor += files.len() as u64;
-                    data.report.known_files_imported += files.len();
-                    data.known_files.extend(files);
-                    data.report.files_processed.push("known.met".to_string());
-                }
-                Err(e) => data
-                    .report
-                    .warnings
-                    .push(format!("Failed to parse known.met: {e}")),
-            },
-            Err(e) => data
-                .report
-                .warnings
-                .push(format!("Failed to read known.met: {e}")),
-        }
     }
 
     // 4. nodes.dat
@@ -239,30 +212,6 @@ pub fn import_emule_directory(dir: &Path, next_id: u64) -> ImportedEmuleData {
                 .report
                 .warnings
                 .push(format!("Failed to read clients.met: {e}")),
-        }
-    }
-
-    // 8c. known2_64.met (AICH SHA-1 hashsets)
-    for fname in ["known2_64.met", "known2.met"] {
-        let p = dir.join(fname);
-        if p.is_file() {
-            match fs::read(&p) {
-                Ok(bytes) => match known2_met::parse_known2_met(&bytes) {
-                    Ok(sets) => {
-                        data.report.aich_sets_imported += sets.len();
-                        data.aich_hashsets.extend(sets);
-                        data.report.files_processed.push(fname.to_string());
-                    }
-                    Err(e) => data
-                        .report
-                        .warnings
-                        .push(format!("Failed to parse {fname}: {e}")),
-                },
-                Err(e) => data
-                    .report
-                    .warnings
-                    .push(format!("Failed to read {fname}: {e}")),
-            }
         }
     }
 
@@ -429,7 +378,7 @@ fn import_ipfilter(path: &Path, name: &str, data: &mut ImportedEmuleData) {
     data.report.files_processed.push(name.to_owned());
 }
 
-/// Imports a single aMule/eMule file (`server.met`, `known.met`, `*.part.met`,
+/// Imports a single aMule/eMule file (`server.met`, `*.part.met`,
 /// `nodes.dat`, `emfriends.met`, `shareddir.dat`, `addresses.dat`, `ipfilter.dat`, or `ed2k://` list).
 pub fn import_single_file(path: &Path, next_id: u64) -> ImportedEmuleData {
     if path.is_dir() {
@@ -442,6 +391,11 @@ pub fn import_single_file(path: &Path, next_id: u64) -> ImportedEmuleData {
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
+
+    if matches!(fname.as_str(), "known.met" | "known2.met" | "known2_64.met") {
+        data.report.warnings.push(format!("Import of {fname} is unsupported."));
+        return data;
+    }
 
     if fname.ends_with(".conf") {
         data.report.warnings.push(
@@ -457,21 +411,6 @@ pub fn import_single_file(path: &Path, next_id: u64) -> ImportedEmuleData {
                 Ok(credits) => {
                     data.report.credits_imported = credits.len();
                     data.credits = credits;
-                    data.report.files_processed.push(fname);
-                }
-                Err(e) => data.report.warnings.push(format!("Failed to parse {fname}: {e}")),
-            },
-            Err(e) => data.report.warnings.push(format!("Read error: {e}")),
-        }
-        return data;
-    }
-
-    if fname == "known2_64.met" || fname == "known2.met" {
-        match fs::read(path) {
-            Ok(bytes) => match known2_met::parse_known2_met(&bytes) {
-                Ok(sets) => {
-                    data.report.aich_sets_imported = sets.len();
-                    data.aich_hashsets = sets;
                     data.report.files_processed.push(fname);
                 }
                 Err(e) => data.report.warnings.push(format!("Failed to parse {fname}: {e}")),
@@ -558,24 +497,6 @@ pub fn import_single_file(path: &Path, next_id: u64) -> ImportedEmuleData {
                 Ok(servers) => {
                     data.report.servers_imported = servers.len();
                     data.servers = servers;
-                    data.report.files_processed.push(fname);
-                }
-                Err(e) => data
-                    .report
-                    .warnings
-                    .push(format!("Failed to parse {fname}: {e}")),
-            },
-            Err(e) => data.report.warnings.push(format!("Read error: {e}")),
-        }
-        return data;
-    }
-
-    if fname == "known.met" || (fname.contains("known") && fname.ends_with(".met")) {
-        match fs::read(path) {
-            Ok(bytes) => match known_met::parse_known_met(&bytes, next_id) {
-                Ok(files) => {
-                    data.report.known_files_imported = files.len();
-                    data.known_files = files;
                     data.report.files_processed.push(fname);
                 }
                 Err(e) => data
@@ -1021,57 +942,6 @@ pub fn generate_sample_emule_dir(dir: &Path) -> io::Result<()> {
         part_met::write_part_met(&dl3).map_err(|e| io::Error::other(e.to_string()))?,
     )?;
 
-    let sample_known = vec![
-        SharedFile {
-            id: 1,
-            file_name: "rMule-Reference-Archive.tar.xz".to_string(),
-            file_path: Some(incoming_dir.join("rMule-Reference-Archive.tar.xz")),
-            file_hash: ed2k::md4_digest(b"rMule-Reference-Archive.tar.xz"),
-            part_hashes: vec![ed2k::md4_digest(b"rmule-p0"), ed2k::md4_digest(b"rmule-p1")],
-            aich_hash: Some("A1B2C3D4E5F6G7H2J3K4L5M6N7P2Q3R4".to_string()),
-            file_size: 14_680_064,
-            file_type: "Arc".to_string(),
-            priority: Priority::Release,
-            requests: 312,
-            accepted_requests: 289,
-            transferred_total: 1_845_000_000,
-            last_modified: now - 600_000,
-        },
-        SharedFile {
-            id: 2,
-            file_name: "Rust_Programming_Language_Edition2024.pdf".to_string(),
-            file_path: Some(incoming_dir.join("Rust_Programming_Language_Edition2024.pdf")),
-            file_hash: ed2k::md4_digest(b"Rust_Programming_Language_Edition2024.pdf"),
-            part_hashes: Vec::new(),
-            aich_hash: None,
-            file_size: 8_421_376,
-            file_type: "Doc".to_string(),
-            priority: Priority::High,
-            requests: 94,
-            accepted_requests: 88,
-            transferred_total: 612_400_000,
-            last_modified: now - 250_000,
-        },
-        SharedFile {
-            id: 3,
-            file_name: "Sintel_2010_1080p_CC-BY.mp4".to_string(),
-            file_path: Some(incoming_dir.join("Sintel_2010_1080p_CC-BY.mp4")),
-            file_hash: ed2k::md4_digest(b"Sintel_2010_1080p_CC-BY.mp4"),
-            part_hashes: (0..12u8).map(|i| ed2k::md4_digest(&[b's', i])).collect(),
-            aich_hash: Some("Z9Y8X7W6V5U4T3S2R1Q9P8N7M6L5K4J3".to_string()),
-            file_size: 112_840_192,
-            file_type: "Video".to_string(),
-            priority: Priority::Auto,
-            requests: 175,
-            accepted_requests: 142,
-            transferred_total: 4_190_000_000,
-            last_modified: now - 90_000,
-        },
-    ];
-    let known_bytes = known_met::write_known_met(&sample_known)
-        .map_err(|e| io::Error::other(e.to_string()))?;
-    fs::write(dir.join("known.met"), known_bytes)?;
-
     let sample_nodes: Vec<KadNode> = (0..12u8)
         .map(|i| KadNode {
             kad_id: ed2k::md4_digest(&[b'k', b'a', b'd', i]),
@@ -1168,25 +1038,6 @@ pub fn generate_sample_emule_dir(dir: &Path) -> io::Result<()> {
     fs::write(
         dir.join("clients.met"),
         clients_met::write_clients_met(&sample_credits)
-            .map_err(|e| io::Error::other(e.to_string()))?,
-    )?;
-
-    // known2_64.met (AICH hashsets)
-    let sample_aich = vec![
-        AichHashSetEntry {
-            master_hash_sha1: [0x53u8; 20],
-            master_hash_base32: known2_met::encode_base32(&[0x53u8; 20]),
-            part_hash_count: 15,
-        },
-        AichHashSetEntry {
-            master_hash_sha1: [0xA7u8; 20],
-            master_hash_base32: known2_met::encode_base32(&[0xA7u8; 20]),
-            part_hash_count: 12,
-        },
-    ];
-    fs::write(
-        dir.join("known2_64.met"),
-        known2_met::write_known2_met(&sample_aich)
             .map_err(|e| io::Error::other(e.to_string()))?,
     )?;
 

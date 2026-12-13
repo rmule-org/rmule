@@ -1,6 +1,3 @@
-use crate::rmule::emule::known_met::{
-    FT_AICH_HASH, FT_FILENAME, FT_FILESIZE, FT_FILESIZE_HI, FT_FILETYPE,
-};
 use crate::rmule::emule::tag::{
     MetError, MetResult, MetTag, read_hash16, read_tag, read_u8, read_u16_le, read_u32_le,
     write_tag,
@@ -12,6 +9,12 @@ use std::path::PathBuf;
 
 pub const PARTFILE_VERSION: u8 = 0xE0;
 pub const PARTFILE_VERSION_LARGEFILE: u8 = 0xE2;
+
+const FT_FILENAME: u8 = 0x01;
+const FT_FILESIZE: u8 = 0x02;
+const FT_FILETYPE: u8 = 0x03;
+const FT_AICH_HASH: u8 = 0x27;
+const FT_FILESIZE_HI: u8 = 0x3A;
 
 pub const FT_TRANSFERRED: u8 = 0x08;
 pub const FT_GAPSTART: u8 = 0x09;

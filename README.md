@@ -36,8 +36,8 @@
 - **Crash-Safe Storage (RMDF v1.2) & Disk Guard**
   - Atomic `.rmdl` + `.rmpart` native transfer storage with timed durable flushes, configurable write coalescing, MD4 chunk verification, and automatic low-disk-space protection. See the [RMDF v1.2 Storage Protocol Specification](docs/rmdf-protocol.md).
 - **Read-Only aMule/eMule Migration**
-  - Non-destructive import of existing aMule/eMule profiles: `server.met`, `staticservers.dat`, `*.part.met`, `known.met`, `known2_64.met` (AICH hashsets), `nodes.dat`, `clients.met`, `canceled.met`, `emfriends.met`, `shareddir.dat`, `addresses.dat`, and `ipfilter.dat`.
-  - Note: legacy `amule.conf` is intentionally **not** imported; rMule uses its own native `rmule.toml` configuration.
+  - Non-destructive import of existing aMule/eMule profiles: `server.met`, `staticservers.dat`, `*.part.met`, `nodes.dat`, `clients.met`, `canceled.met`, `emfriends.met`, `shareddir.dat`, `addresses.dat`, and `ipfilter.dat`.
+  - rMule uses its own `rmule.toml` configuration. The legacy file databases `known.met`, `known2.met`, and `known2_64.met` are excluded from import.
 - **Remote RPC & MCP Automation**
   - Native `rmule.toml` configuration and authenticated remote TCP RPC (`rmuled --listen` / `rmule --remote`).
   - Built-in **Model Context Protocol (MCP)** JSON-RPC 2.0 stdio server (`rmuled --mcp`) and agent skill in [`skills/rmule-cli/SKILL.md`](skills/rmule-cli/SKILL.md).
