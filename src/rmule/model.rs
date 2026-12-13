@@ -581,7 +581,7 @@ impl ClientIdentity {
 }
 
 /// Download category parsed from `amule.conf` `[Cat1]..[CatN]` sections.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownloadCategory {
     pub id: u32,
     pub title: String,
@@ -634,7 +634,7 @@ fn default_upload_queue_size() -> u32 {
 }
 
 /// Core configuration for rMule (`rmule.toml`), aligned with aMule's `PrefsUnifiedDlg` categories.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RMuleConfig {
     // General

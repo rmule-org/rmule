@@ -129,6 +129,7 @@ pub struct RMuleApp {
 
     // Core rMule state
     pub config: RMuleConfig,
+    last_daemon_config: Option<RMuleConfig>,
     pub identity: Option<ClientIdentity>,
     pub categories: Vec<DownloadCategory>,
     pub servers: Vec<ServerEntry>,
@@ -388,6 +389,7 @@ impl RMuleApp {
             daemon_pid: None,
             show_remote_bar: ipc.is_remote(),
             config,
+            last_daemon_config: None,
             identity: None,
             categories: Vec::new(),
             servers: init_servers,
@@ -536,17 +538,9 @@ impl RMuleApp {
         cx: &mut Context<Self>,
     ) {
         let prev_max_search_id = self.search_sessions.iter().map(|s| s.id).max().unwrap_or(0);
-        let config_changed = self.config.nick != snap.config.nick
-            || self.config.tcp_port != snap.config.tcp_port
-            || self.config.udp_port != snap.config.udp_port
-            || self.config.incoming_dir != snap.config.incoming_dir
-            || self.config.temp_dir != snap.config.temp_dir
-            || self.config.min_free_disk_mb != snap.config.min_free_disk_mb;
-
         self.daemon_pid = Some(snap.pid);
         self.last_state_rev = snap.state_rev;
-        self.config = snap.config;
-        if config_changed {
+        if update_preferences_from_daemon(&mut self.last_daemon_config, &mut self.config, snap.config) {
             self.sync_pref_inputs(window, cx);
         }
         self.identity = snap.identity;
@@ -1064,6 +1058,7 @@ impl RMuleApp {
         self.poll_gen = self.poll_gen.wrapping_add(1);
         self.live_poll_active = false;
         self.last_state_rev = 0;
+        self.last_daemon_config = None;
         self.ipc = new_ipc.clone();
         self.daemon_pid = None;
         let label = new_ipc.target_label();
@@ -2590,5 +2585,44 @@ impl Render for RMuleApp {
             .when_some(self.client_details_dialog_addr.clone(), |root, addr| {
                 root.child(self.render_client_details_dialog(addr, cx))
             })
+    }
+}
+
+fn update_preferences_from_daemon(
+    last_config: &mut Option<RMuleConfig>,
+    draft: &mut RMuleConfig,
+    incoming: RMuleConfig,
+) -> bool {
+    if last_config.as_ref() == Some(&incoming) {
+        return false;
+    }
+    draft.clone_from(&incoming);
+    *last_config = Some(incoming);
+    true
+}
+
+#[cfg(test)]
+mod preference_sync_tests {
+    use super::{RMuleConfig, update_preferences_from_daemon};
+
+    #[test]
+    fn snapshots_sync_proxy_and_limits_without_overwriting_edits_on_each_poll() {
+        let mut last = None;
+        let mut draft = RMuleConfig::default();
+        let incoming = RMuleConfig {
+            max_download_kbps: 256,
+            proxy_host: "proxy.example".to_owned(),
+            ..Default::default()
+        };
+        assert!(update_preferences_from_daemon(&mut last, &mut draft, incoming.clone()));
+        assert_eq!(draft.proxy_host, "proxy.example");
+        assert_eq!(draft.max_download_kbps, 256);
+        draft.proxy_enabled = !draft.proxy_enabled;
+        assert!(!update_preferences_from_daemon(&mut last, &mut draft, incoming.clone()));
+        assert_ne!(draft.proxy_enabled, incoming.proxy_enabled);
+
+        let updated = RMuleConfig { max_download_kbps: 512, ..incoming };
+        assert!(update_preferences_from_daemon(&mut last, &mut draft, updated));
+        assert_eq!(draft.max_download_kbps, 512);
     }
 }
