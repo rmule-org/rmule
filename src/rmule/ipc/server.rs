@@ -478,6 +478,31 @@ impl DaemonState {
         });
     }
 
+    pub(super) fn apply_discovered_sources(
+        &mut self,
+        download_id: u64,
+        source_count: usize,
+        cancel: &AtomicBool,
+        shutdown: &AtomicBool,
+    ) -> bool {
+        if cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(dl) = self.downloads.iter_mut().find(|d| {
+            d.id == download_id
+                && matches!(d.status, DownloadStatus::Downloading | DownloadStatus::Waiting)
+        }) else {
+            return false;
+        };
+        dl.sources_total = dl.sources_total.max(source_count as u32);
+        dl.status = if source_count == 0 {
+            DownloadStatus::Waiting
+        } else {
+            DownloadStatus::Downloading
+        };
+        true
+    }
+
     pub fn is_peer_ip_blocked(&self, ip: Ipv4Addr) -> bool {
         self.config.ip_filter_enabled
             && is_ip_blocked(&self.ip_filter_rules, ip, self.config.ip_filter_level)
@@ -2055,7 +2080,9 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
             let Some(dl) = st.downloads.iter().find(|d| d.id == download_id) else {
                 return;
             };
-            if dl.status == DownloadStatus::Complete {
+            if !matches!(dl.status, DownloadStatus::Downloading | DownloadStatus::Waiting)
+                || cancel.load(Ordering::Acquire)
+            {
                 return;
             }
             let snap = RmdlSnapshot::from_download_item(dl, false);
@@ -2214,13 +2241,8 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
             }
 
             if let Ok(mut st) = rt.state.lock() {
-                if let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id) {
-                    dl.sources_total = dl.sources_total.max(peers.len() as u32);
-                    dl.status = if peers.is_empty() {
-                        DownloadStatus::Waiting
-                    } else {
-                        DownloadStatus::Downloading
-                    };
+                if !st.apply_discovered_sources(download_id, peers.len(), &cancel, &rt.shutdown) {
+                    break;
                 }
                 if first_cycle || !peers.is_empty() {
                     st.push_log(
@@ -2335,8 +2357,10 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                                             && last_ui_sync.elapsed() >= Duration::from_millis(120));
                                     if should_sync
                                         && let Ok(mut st) = rt_w.state.lock()
-                                        && let Some(dl) =
-                                            st.downloads.iter_mut().find(|d| d.id == download_id)
+                                        && !cancel_w.load(Ordering::Acquire)
+                                        && let Some(dl) = st.downloads.iter_mut().find(|d| {
+                                            d.id == download_id && d.status == DownloadStatus::Downloading
+                                        })
                                     {
                                         if let Some(p) = dl
                                             .active_peers
@@ -2493,6 +2517,15 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                 }
                 st.push_log(LogLevel::Error, "RMDF", format!("Failed to flush {file_name}: {e}"));
             }
+            return;
+        }
+
+        if cancel.load(Ordering::Acquire)
+            || rt.shutdown.load(Ordering::Acquire)
+            || rt.state.lock().unwrap().downloads.iter().all(|dl| {
+                dl.id != download_id || dl.status == DownloadStatus::Paused
+            })
+        {
             return;
         }
 
@@ -2948,7 +2981,9 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
                         {
                             flag.store(true, Ordering::Release);
                         }
-                        if let Some(d) = st.downloads.iter_mut().find(|d| d.id == id) {
+                        if let Some(d) = st.downloads.iter_mut().find(|d| d.id == id)
+                            && d.status != DownloadStatus::Complete
+                        {
                             d.status = DownloadStatus::Paused;
                             d.speed_bps = 0;
                             d.sources_active = 0;

@@ -518,6 +518,22 @@ fn test_daemon_auto_resumes_active_rmdl_downloads_on_startup() {
 }
 
 #[test]
+fn test_discovery_does_not_overwrite_paused_download() {
+    use std::sync::atomic::AtomicBool;
+    let dir = tempfile::tempdir().unwrap();
+    crate::rmule::emule::generate_sample_emule_dir(dir.path()).unwrap();
+    let mut state = super::server::DaemonState::new(dir.path().join("cfg"));
+    state.apply_imported(crate::rmule::emule::import_single_file(
+        &dir.path().join("Temp/001.part.met"), 1,
+    ));
+    let dl = state.downloads.last_mut().unwrap();
+    dl.status = DownloadStatus::Paused;
+    let id = dl.id;
+    assert!(!state.apply_discovered_sources(id, 0, &AtomicBool::new(false), &AtomicBool::new(false)));
+    assert_eq!(state.downloads.last().unwrap().status, DownloadStatus::Paused);
+}
+
+#[test]
 fn test_source_reask_backoff_and_20_minute_cap() {
     use crate::rmule::ipc::server::compute_source_reask_delay;
 
