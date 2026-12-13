@@ -407,19 +407,15 @@ impl DaemonState {
         let mut saved = 0usize;
         let mut errors = Vec::new();
         for dl in &mut self.downloads {
-            let snap = RmdlSnapshot::from_download_item(dl, !dl.is_native_rmdl);
+            let mut snap = RmdlSnapshot::from_download_item(dl, !dl.is_native_rmdl);
             let dest = temp_dir.join(snap.rmdl_file_name());
             if let Ok(existing) = crate::rmule::storage::rmdf::load_rmdl(&dest)
                 && existing.bitmap.completed_bytes() > snap.bitmap.completed_bytes()
             {
                 continue;
             }
-            match save_rmdl_atomic(&dest, &snap) {
+            match persist_download_snapshot(&temp_dir, dl, &mut snap) {
                 Ok(()) => {
-                    dl.is_native_rmdl = true;
-                    dl.part_file_name = Some(snap.rmpart_file_name());
-                    dl.source_met_path = Some(dest);
-                    dl.bitmap = Some(snap.bitmap);
                     saved += 1;
                 }
                 Err(e) => errors.push(format!("{}: {e}", dl.file_name)),
@@ -2011,6 +2007,25 @@ fn get_download_worker_lock(rt: &DaemonRuntime, download_id: u64) -> Arc<Mutex<(
         .clone()
 }
 
+fn persist_download_snapshot(
+    temp_dir: &Path,
+    dl: &mut DownloadItem,
+    snap: &mut RmdlSnapshot,
+) -> crate::rmule::storage::rmdf::RmdfResult<()> {
+    if !dl.is_native_rmdl && let Some(path) = dl.source_met_path.as_deref() {
+        PartStore::migrate_legacy_part(temp_dir, path, snap)?;
+    }
+    let dest = temp_dir.join(snap.rmdl_file_name());
+    save_rmdl_atomic(&dest, snap)?;
+    dl.is_native_rmdl = true;
+    dl.part_file_name = Some(snap.rmpart_file_name());
+    dl.source_met_path = Some(dest);
+    dl.completed_bytes = snap.bitmap.completed_bytes();
+    dl.gaps = snap.bitmap.to_emule_gaps();
+    dl.bitmap = Some(snap.bitmap.clone());
+    Ok(())
+}
+
 fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
     let cancel = Arc::new(AtomicBool::new(false));
     if let Ok(mut map) = rt.download_cancels.lock()
@@ -2040,8 +2055,9 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
             proxy,
             servers,
         ) = {
-            let st = rt.state.lock().unwrap();
-            let Some(dl) = st.downloads.iter().find(|d| d.id == download_id) else {
+            let mut st = rt.state.lock().unwrap();
+            let temp_dir = PathBuf::from(&st.config.temp_dir);
+            let Some(dl) = st.downloads.iter_mut().find(|d| d.id == download_id) else {
                 return;
             };
             if !matches!(dl.status, DownloadStatus::Downloading | DownloadStatus::Waiting)
@@ -2049,7 +2065,14 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
             {
                 return;
             }
-            let snap = RmdlSnapshot::from_download_item(dl, false);
+            let mut snap = RmdlSnapshot::from_download_item(dl, !dl.is_native_rmdl);
+            if !dl.is_native_rmdl
+                && let Err(err) = persist_download_snapshot(&temp_dir, dl, &mut snap)
+            {
+                dl.status = DownloadStatus::Error(err.to_string());
+                st.push_log(LogLevel::Error, "RMDF", format!("Could not migrate legacy download: {err}"));
+                return;
+            }
             let srvs: Vec<(Ipv4Addr, u16)> = st.servers.iter().map(|s| (s.ip, s.port)).collect();
             (
                 snap,

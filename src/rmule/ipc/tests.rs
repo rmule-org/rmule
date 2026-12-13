@@ -376,6 +376,35 @@ fn test_add_ed2k_link_auto_starts_download_and_respects_paused_config() {
 }
 
 #[test]
+fn test_legacy_payload_survives_native_save_and_reload() {
+    use crate::rmule::{config, emule, model::RMuleConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path().join("cfg");
+    let temp_dir = dir.path().join("native");
+    let legacy_dir = dir.path().join("legacy");
+    emule::generate_sample_emule_dir(&legacy_dir).unwrap();
+    let cfg = RMuleConfig {
+        temp_dir: temp_dir.display().to_string(),
+        ..Default::default()
+    };
+    config::save_rmule_toml_atomic(&config_dir.join("rmule.toml"), &cfg).unwrap();
+    let part_path = legacy_dir.join("Temp/001.part");
+    std::fs::write(&part_path, b"payload").unwrap();
+    let mut imported = emule::import_single_file(&legacy_dir.join("Temp/001.part.met"), 1);
+    let download = &mut imported.downloads[0];
+    download.status = DownloadStatus::Paused;
+    download.bitmap.as_mut().unwrap().add_downloaded_range(0, 7);
+    let digest = crate::rmule::model::encode_hex_upper(&download.file_hash);
+    let mut state = super::server::DaemonState::new(config_dir.clone());
+    state.apply_imported(imported);
+    assert!(!state.save_all_rmdl().1);
+    assert_eq!(std::fs::read(temp_dir.join(format!("{digest}.rmpart"))).unwrap(), b"payload");
+    assert_eq!(std::fs::read(&part_path).unwrap(), b"payload");
+    let reloaded = super::server::DaemonState::new(config_dir);
+    assert_eq!(reloaded.downloads[0].completed_bytes, 7);
+}
+
+#[test]
 fn test_daemon_auto_resumes_active_rmdl_downloads_on_startup() {
     use crate::rmule::config as rmule_config;
     use crate::rmule::model::{Priority, RMuleConfig};
