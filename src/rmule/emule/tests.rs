@@ -169,8 +169,6 @@ fn test_sample_emule_directory_full_roundtrip() {
     assert_eq!(imported.servers.len(), 6); // 4 from server.met + 2 from staticservers.dat
     assert_eq!(imported.report.static_servers_imported, 2);
     assert_eq!(imported.downloads.len(), 3);
-    assert_eq!(imported.known_files.len(), 3);
-    assert_eq!(imported.aich_hashsets.len(), 2);
     assert_eq!(imported.kad_nodes.len(), 12);
     assert_eq!(imported.credits.len(), 3);
     assert!(imported.credits[0].score_ratio() > 1.0);
@@ -269,27 +267,45 @@ fn test_nodes_dat_v0_legacy_format() {
 }
 
 #[test]
-fn test_emule_spec_byte_vectors_known2_tags_and_identity() {
-    // 1. Real known2_64.met v2 format: [0x02][20B master][u32 count][count*20B] x 2 records
-    let mut k2 = vec![0x02u8];
-    k2.extend_from_slice(&[0x11u8; 20]);
-    k2.extend_from_slice(&1u32.to_le_bytes()); // u32 count = 1
-    k2.extend_from_slice(&[0xAAu8; 20]);
-    k2.extend_from_slice(&[0x22u8; 20]);
-    k2.extend_from_slice(&0u32.to_le_bytes()); // u32 count = 0
-    let entries = known2_met::parse_known2_met(&k2).expect("parse known2_64.met v2");
-    assert_eq!(entries.len(), 2);
-    assert_eq!(entries[0].master_hash_sha1, [0x11u8; 20]);
-    assert_eq!(entries[0].part_hash_count, 1);
-    assert_eq!(entries[1].master_hash_sha1, [0x22u8; 20]);
-    assert_eq!(entries[1].part_hash_count, 0);
+fn test_known_databases_are_skipped_on_directory_and_single_file_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let known = [
+        0x0E, 1, 0, 0, 0, // version and file count
+        0, 0, 0, 0, // modified timestamp
+        1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, // MD4 hash
+        0, 0, // part hash count
+        0, 0, 0, 0, // tag count
+    ];
+    let mut known2 = vec![0x02];
+    known2.extend_from_slice(&[0x11; 20]);
+    known2.extend_from_slice(&0u32.to_le_bytes());
 
-    // 2. Real eMule/aMule tag IDs: FT_DLPRIORITY = 0x18, FT_LASTSEENCOMPLETE = 0x05, FT_ULPRIORITY = 0x19
+    for (name, bytes) in [
+        ("known.met", known.as_slice()),
+        ("known2.met", known2.as_slice()),
+        ("known2_64.met", known2.as_slice()),
+    ] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let single = import_single_file(&path, 1);
+        assert_eq!(single.report.total_items(), 0);
+        assert!(single.report.files_processed.is_empty());
+        assert_eq!(single.report.warnings.len(), 1);
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+    }
+
+    let directory = import_emule_directory(dir.path(), 1);
+    assert_eq!(directory.report.total_items(), 0);
+    assert!(directory.report.files_processed.is_empty());
+    assert!(directory.report.warnings.is_empty());
+}
+
+#[test]
+fn test_emule_spec_byte_vectors_tags_and_identity() {
     assert_eq!(part_met::FT_DLPRIORITY, 0x18);
     assert_eq!(part_met::FT_LASTSEENCOMPLETE, 0x05);
-    assert_eq!(known_met::FT_ULPRIORITY, 0x19);
 
-    // 3. Real preferences.dat version byte = 0x14; cryptkey.dat alone must NOT synthesize zero user_hash
+    // Real preferences.dat version byte = 0x14; cryptkey.dat alone must NOT synthesize zero user_hash
     let mut prefs = vec![0x14u8];
     prefs.extend_from_slice(&[0x5Au8; 16]);
     let ident = identity::parse_identity(Some(&prefs), Some(&[0x30u8; 64]))

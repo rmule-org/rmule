@@ -27,7 +27,7 @@ impl RMuleApp {
             (
                 "2",
                 "选择整目录导入或按需单文件导入",
-                "推荐点击「Import aMule/eMule Directory...」一次性导入整个目录；若只需迁移部分数据，点击「Import Individual File(s)...」单独选择 server.met、*.part.met、known.met、nodes.dat 或 emfriends.met（rMule 使用 rmule.toml 保存设置）。",
+                "推荐点击「Import aMule/eMule Directory...」一次性导入整个目录；若只需迁移部分数据，点击「Import Individual File(s)...」单独选择 server.met、*.part.met、nodes.dat 或 emfriends.met（rMule 使用 rmule.toml 保存设置）。",
             ),
             (
                 "3",
@@ -40,8 +40,6 @@ impl RMuleApp {
             ("server.met (+ .old)", "导入 eD2K 服务器列表（IP、端口、在线人数、文件数）", "Networks -> Servers", "Binary 0x0E/0xE0"),
             ("staticservers.dat", "导入静态常驻服务器及优先级列表", "Networks -> Servers", "Text"),
             ("Temp/*.part.met", "导入未完成下载、MD4 哈希、Gap 区间与 9.28 MiB 分块图（自动 .bak 回退）", "Transfers (→ RMDF)", "Binary 0xE0/0xE2"),
-            ("known.met", "导入已知与共享文件索引及历史上传量统计", "Shared Files", "Binary 0x0E/0x0F"),
-            ("known2_64.met", "导入 AICH SHA-1 分块校验哈希树集合", "Shared Files", "Binary 0x02"),
             ("nodes.dat", "导入 Kademlia (Kad) 路由表节点（兼容 v0/v1/v2/v3）", "Networks -> Kad", "Binary Kad"),
             ("clients.met", "导入历史 Peer 积分数据库（上传/下载累计、积分倍率、公钥）", "Networks -> Credits", "Binary 0x11/0x12"),
             ("preferences.dat / cryptkey.dat", "导入永久 UserHash 与 RSA-384 安全身份密钥", "Networks -> Credits", "Binary / DER"),
@@ -306,8 +304,6 @@ impl RMuleApp {
                                 .flex_wrap()
                                 .child(Tag::info().child(format!("Servers: {} (Static: {})", rep.servers_imported, rep.static_servers_imported)))
                                 .child(Tag::primary().child(format!("Downloads (.part.met): {}", rep.downloads_imported)))
-                                .child(Tag::success().child(format!("Shared (known.met): {}", rep.known_files_imported)))
-                                .child(Tag::info().child(format!("AICH (known2_64): {}", rep.aich_sets_imported)))
                                 .child(Tag::secondary().child(format!("Kad Nodes: {}", rep.kad_nodes_imported)))
                                 .child(Tag::primary().child(format!("Credits (clients.met): {}", rep.credits_imported)))
                                 .child(Tag::warning().child(format!("Cancelled: {}", rep.cancelled_imported)))
