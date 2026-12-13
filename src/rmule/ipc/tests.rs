@@ -1001,6 +1001,7 @@ fn test_concurrent_ensure_server_connected_establishes_single_session() {
         download_cancels: Arc::new(Mutex::new(HashMap::new())),
         download_locks: Arc::new(Mutex::new(HashMap::new())),
         found_sources: Arc::new(Mutex::new(HashMap::new())),
+        download_rate_limiter: crate::rmule::network::DownloadRateLimiter::default(),
         upload_ctrl: Arc::new(crate::rmule::network::UploadController::new(4)),
         server_connect_lock: Mutex::new(()),
     });

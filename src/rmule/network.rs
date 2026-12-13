@@ -1867,15 +1867,45 @@ pub fn is_within_in_flight(start: u64, end: u64, in_flight: &[(usize, u64, u64)]
     start < end && in_flight.iter().any(|&(_, s, e)| start >= s && end <= e)
 }
 
-/// Connects to a HighID eD2K peer and concurrently pulls unclaimed missing blocks into `shared`,
+#[derive(Default)]
+pub(crate) struct DownloadRateLimiter {
+    next_at: Mutex<Option<Instant>>,
+}
+
+impl DownloadRateLimiter {
+    fn reserve(&self, now: Instant, bytes: u64, limit_kbps: u32) -> Instant {
+        if limit_kbps == 0 || bytes == 0 {
+            return now;
+        }
+        let mut next_at = self.next_at.lock().unwrap();
+        let base = next_at.map_or(now, |time| time.max(now));
+        let duration = Duration::from_secs_f64(bytes as f64 / (f64::from(limit_kbps) * 1024.0));
+        let deadline = base + duration;
+        *next_at = Some(deadline);
+        deadline
+    }
+
+    fn pace(&self, bytes: u64, limit_kbps: u32, cancel: &AtomicBool) {
+        let deadline = self.reserve(Instant::now(), bytes, limit_kbps);
+        while !cancel.load(Ordering::Acquire) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+    }
+}
+
 /// invoking `store.maybe_flush_durable(&mut snap)` periodically (every 15s or per 9.28 MiB chunk)
-/// and enforcing `max_download_kbps` (0 = unlimited).
-pub fn download_from_peer_shared<F>(
+/// Pulls unclaimed blocks from a HighID peer using the daemon's shared download limit.
+pub(crate) fn download_from_peer_shared<F>(
     peer_ip: Ipv4Addr,
     peer_port: u16,
     nick: &str,
     client_port: u16,
     user_hash: Option<[u8; 16]>,
+    rate_limiter: &DownloadRateLimiter,
     max_download_kbps: u32,
     proxy: Option<&Socks5Config>,
     shared: &Arc<Mutex<SharedDownloadContext>>,
@@ -1936,7 +1966,7 @@ where
             match stream.read(&mut tmp) {
                 Ok(0) => break,
                 Ok(n) => {
-                    last_activity = Instant::now();
+                    let downloaded_before_read = total_downloaded;
                     pending.extend_from_slice(&tmp[..n]);
 
                     let mut pos = 0usize;
@@ -2204,18 +2234,12 @@ where
                         pending.drain(0..pos);
                     }
 
-                    // Bandwidth pacing if max_download_kbps > 0
-                    if max_download_kbps > 0 && total_downloaded > 0 {
-                        let limit_bps = u64::from(max_download_kbps) * 1024;
-                        let target_secs = total_downloaded as f64 / limit_bps as f64;
-                        let actual_secs = started.elapsed().as_secs_f64();
-                        if target_secs > actual_secs {
-                            let sleep_ms = ((target_secs - actual_secs) * 1000.0).min(250.0) as u64;
-                            if sleep_ms > 5 {
-                                std::thread::sleep(Duration::from_millis(sleep_ms));
-                            }
-                        }
-                    }
+                    rate_limiter.pace(
+                        total_downloaded - downloaded_before_read,
+                        max_download_kbps,
+                        cancel,
+                    );
+                    last_activity = Instant::now();
 
                     // Claim next batch of unclaimed missing blocks once current batch finishes
                     if accepted {
@@ -3550,6 +3574,17 @@ mod tests {
             parse_and_validate_request_parts(&oversized_body, 10_000_000).is_none(),
             "range > 180 KiB must be rejected"
         );
+    }
+
+    #[test]
+    fn test_download_rate_limit_is_shared_across_reservations() {
+        let limiter = DownloadRateLimiter::default();
+        let now = Instant::now();
+        assert_eq!(limiter.reserve(now, 1024, 1), now + Duration::from_secs(1));
+        assert_eq!(limiter.reserve(now, 2048, 1), now + Duration::from_secs(3));
+        assert_eq!(limiter.reserve(now, 2048, 0), now);
+        let later = now + Duration::from_secs(10);
+        assert_eq!(limiter.reserve(later, 1024, 1), later + Duration::from_secs(1));
     }
 
     #[test]

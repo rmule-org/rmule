@@ -657,6 +657,7 @@ pub struct DaemonRuntime {
     pub download_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>>,
     pub download_locks: Arc<Mutex<HashMap<u64, Arc<Mutex<()>>>>>,
     pub found_sources: Arc<Mutex<HashMap<[u8; 16], Vec<(Ipv4Addr, u16)>>>>,
+    pub(crate) download_rate_limiter: network::DownloadRateLimiter,
     pub upload_ctrl: Arc<network::UploadController>,
     pub server_connect_lock: Mutex<()>,
 }
@@ -682,6 +683,7 @@ impl DaemonServer {
                 download_cancels: Arc::new(Mutex::new(HashMap::new())),
                 download_locks: Arc::new(Mutex::new(HashMap::new())),
                 found_sources: Arc::new(Mutex::new(HashMap::new())),
+                download_rate_limiter: network::DownloadRateLimiter::default(),
                 upload_ctrl: Arc::new(network::UploadController::new(
                     network::DEFAULT_UPLOAD_SLOTS,
                 )),
@@ -2243,11 +2245,6 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
             if !peers.is_empty() {
                 let peer_queue = Arc::new(Mutex::new(VecDeque::from(peers.clone())));
                 let worker_count = peers.len().clamp(1, max_peers_per_file);
-                let per_peer_kbps = if max_dl_kbps > 0 {
-                    (max_dl_kbps / worker_count as u32).max(1)
-                } else {
-                    0
-                };
 
                 let mut handles = Vec::with_capacity(worker_count);
                 for _ in 0..worker_count {
@@ -2318,7 +2315,8 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                                 &nick_w,
                                 client_port,
                                 user_hash,
-                                per_peer_kbps,
+                                &rt_w.download_rate_limiter,
+                                max_dl_kbps,
                                 proxy_w.as_ref(),
                                 &sh,
                                 &cancel_w,
