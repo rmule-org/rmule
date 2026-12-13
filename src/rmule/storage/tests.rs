@@ -238,6 +238,23 @@ fn test_part_store_write_verify_rescue_and_finalize() {
 }
 
 #[test]
+fn test_complete_bitmap_still_needs_a_multichunk_hashset() {
+    let dir = tempfile::tempdir().unwrap();
+    emule::generate_sample_emule_dir(dir.path()).unwrap();
+    let imported = emule::import_emule_directory(dir.path(), 1);
+    let mut snap = RmdlSnapshot::from_download_item(&imported.downloads[0], true);
+    snap.file_size = crate::rmule::model::ED2K_CHUNK_SIZE + 1;
+    snap.bitmap = TransferBitmap::new(snap.file_size);
+    snap.bitmap.add_downloaded_range(0, snap.file_size);
+    snap.ed2k_part_hashes.clear();
+    assert!(snap.needs_ed2k_hashset());
+    assert!(!snap.ready_for_verification());
+
+    snap.ed2k_part_hashes = vec![[1; 16], [2; 16]];
+    assert!(snap.ready_for_verification());
+}
+
+#[test]
 fn test_emule_part_met_migration_to_native_rmdl() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let emule_dir = tmp.path().join("emule_old");

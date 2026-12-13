@@ -99,6 +99,14 @@ impl RmdlSnapshot {
     }
 
     /// Canonical collision-free `.rmpart` filename derived from the eD2K MD4 hash.
+    pub(crate) fn needs_ed2k_hashset(&self) -> bool {
+        self.bitmap.chunk_count > 1 && self.ed2k_part_hashes.is_empty()
+    }
+
+    pub(crate) fn ready_for_verification(&self) -> bool {
+        self.bitmap.completed_bytes() >= self.file_size && !self.needs_ed2k_hashset()
+    }
+
     pub fn rmpart_file_name(&self) -> String {
         format!("{}.rmpart", encode_hex_upper(&self.ed2k_md4))
     }

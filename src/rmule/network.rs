@@ -1890,7 +1890,7 @@ where
         (
             ctx.snap.ed2k_md4,
             ctx.snap.file_size,
-            ctx.snap.bitmap.chunk_count > 1 && ctx.snap.ed2k_part_hashes.is_empty(),
+            ctx.snap.needs_ed2k_hashset(),
         )
     };
     let use_i64 = file_size > u32::MAX as u64;
@@ -1919,7 +1919,7 @@ where
                 let mut ctx = shared.lock().unwrap();
                 let SharedDownloadContext { store, snap, .. } = &mut *ctx;
                 let _ = store.maybe_flush_durable(snap);
-                if snap.bitmap.completed_bytes() >= file_size {
+                if snap.ready_for_verification() {
                     break;
                 }
             }
@@ -2221,7 +2221,7 @@ where
                     if accepted {
                         let next_opt = {
                             let mut ctx = shared.lock().unwrap();
-                            if ctx.snap.bitmap.completed_bytes() >= file_size {
+                            if ctx.snap.ready_for_verification() {
                                 None
                             } else if in_flight
                                 .iter()
