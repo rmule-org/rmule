@@ -153,6 +153,64 @@ fn test_daemon_ipc_full_lifecycle_and_reconnect_persistence() {
 }
 
 #[test]
+fn test_server_stats_refresh_returns_before_network_response() {
+    use super::server::DaemonState;
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let endpoint = tmp.path().join("stats.sock");
+    let config_dir = tmp.path().join("cfg");
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    udp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut state = DaemonState::new(config_dir.clone());
+    state.config.tcp_port = 0;
+    state.config.temp_dir = tmp.path().join("temp").display().to_string();
+    state.config.incoming_dir = tmp.path().join("incoming").display().to_string();
+    state.servers.truncate(1);
+    state.servers[0].ip = Ipv4Addr::LOCALHOST;
+    state.servers[0].port = udp.local_addr().unwrap().port() - 4;
+    state.servers[0].users = 0;
+    state.persist_state_best_effort();
+    state.persist_config_best_effort();
+
+    let server = DaemonServer::new(endpoint.clone(), config_dir);
+    let handle = std::thread::spawn(move || server.run_forever());
+    let client = IpcClient::new(endpoint);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while client.call(RpcRequest::Ping).is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    assert!(matches!(client.call(RpcRequest::RefreshServerStats).unwrap(),
+        RpcResponse::State { message: Some(message), .. } if message.starts_with("Started")));
+    let mut packet = [0u8; 32];
+    let (len, peer) = udp.recv_from(&mut packet).unwrap();
+    assert_eq!(len, 6);
+    assert_eq!(packet[..2], [0xE3, 0x96]);
+    assert!(matches!(client.call(RpcRequest::RefreshServerStats).unwrap(),
+        RpcResponse::State { message: Some(message), .. } if message.contains("already in progress")));
+    assert!(matches!(client.call(RpcRequest::Ping).unwrap(), RpcResponse::Pong { .. }));
+
+    let mut response = [0xE3, 0x97, 0, 0, 0, 0, 21, 0, 0, 0, 42, 0, 0, 0];
+    response[2..6].copy_from_slice(&packet[2..6]);
+    udp.send_to(&response, peer).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match client.call(RpcRequest::GetState).unwrap() {
+            RpcResponse::State { snapshot, .. } if snapshot.servers[0].users == 21 => {
+                assert_eq!(snapshot.servers[0].files, 42);
+                break;
+            }
+            _ => assert!(Instant::now() < deadline, "refresh result was not published"),
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    client.call(RpcRequest::Shutdown).unwrap();
+    handle.join().unwrap().unwrap();
+}
+
+#[test]
 fn test_remote_tcp_rpc_auth_and_control() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let endpoint = tmp.path().join("remote_test_rmuled.sock");
@@ -596,9 +654,8 @@ fn test_remote_rpc_rejects_oversized_line_and_locks_out_bruteforce() {
     // 1. Oversized (> 1 MiB) line without newline must be rejected cleanly
     {
         let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-        let junk = vec![b'A'; 1024 * 1024 + 64];
-        let _ = s.write_all(&junk);
-        let _ = s.flush();
+        let junk = vec![b'A'; super::server::MAX_RPC_LINE_BYTES + 1];
+        s.write_all(&junk).expect("send oversized RPC");
         let mut resp = String::new();
         let mut reader = BufReader::new(s);
         reader.read_line(&mut resp).expect("read oversized error");
