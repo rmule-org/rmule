@@ -409,10 +409,13 @@ impl DaemonState {
         for dl in &mut self.downloads {
             let mut snap = RmdlSnapshot::from_download_item(dl, !dl.is_native_rmdl);
             let dest = temp_dir.join(snap.rmdl_file_name());
-            if let Ok(existing) = crate::rmule::storage::rmdf::load_rmdl(&dest)
-                && existing.bitmap.completed_bytes() > snap.bitmap.completed_bytes()
-            {
-                continue;
+            if let Ok(existing) = crate::rmule::storage::rmdf::load_rmdl(&dest) {
+                if existing.bitmap.completed_bytes() > snap.bitmap.completed_bytes() {
+                    continue;
+                }
+                if ed2k::verify_ed2k_hashset(snap.file_size, &snap.ed2k_md4, &existing.ed2k_part_hashes) {
+                    snap.ed2k_part_hashes = existing.ed2k_part_hashes;
+                }
             }
             match persist_download_snapshot(&temp_dir, dl, &mut snap) {
                 Ok(()) => {
@@ -2120,6 +2123,11 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                 return;
             }
             let mut snap = RmdlSnapshot::from_download_item(dl, !dl.is_native_rmdl);
+            if snap.bitmap.chunk_count > 1
+                && !ed2k::verify_ed2k_hashset(snap.file_size, &snap.ed2k_md4, &snap.ed2k_part_hashes)
+            {
+                snap.ed2k_part_hashes.clear();
+            }
             if !dl.is_native_rmdl
                 && let Err(err) = persist_download_snapshot(&temp_dir, dl, &mut snap)
             {
@@ -2189,13 +2197,13 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
 
         // Ongoing source discovery + multi-peer download loop with aMule-style periodic re-ask
         loop {
-            let before_bytes = shared
+            let (before_bytes, ready) = shared
                 .lock()
-                .map(|c| c.snap.bitmap.completed_bytes())
-                .unwrap_or(file_size);
+                .map(|c| (c.snap.bitmap.completed_bytes(), c.snap.ready_for_verification()))
+                .unwrap_or((file_size, true));
             if cancel.load(Ordering::Acquire)
                 || rt.shutdown.load(Ordering::Acquire)
-                || before_bytes >= file_size
+                || ready
             {
                 break;
             }
@@ -2320,7 +2328,7 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                         {
                             let done = sh
                                 .lock()
-                                .map(|c| c.snap.bitmap.completed_bytes() >= file_size)
+                                .map(|c| c.snap.ready_for_verification())
                                 .unwrap_or(true);
                             if done {
                                 break;
@@ -2494,15 +2502,16 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
                         dl.completed_bytes = snap.bitmap.completed_bytes();
                         dl.gaps = snap.bitmap.to_emule_gaps();
                         dl.bitmap = Some(snap.bitmap.clone());
+                        dl.part_hashes.clone_from(&snap.ed2k_part_hashes);
                     }
                 }
             }
 
-            let after_bytes = shared
+            let (after_bytes, ready) = shared
                 .lock()
-                .map(|c| c.snap.bitmap.completed_bytes())
-                .unwrap_or(file_size);
-            if after_bytes >= file_size {
+                .map(|c| (c.snap.bitmap.completed_bytes(), c.snap.ready_for_verification()))
+                .unwrap_or((file_size, true));
+            if ready {
                 break;
             }
 
@@ -2565,7 +2574,7 @@ fn spawn_download_worker(rt: Arc<DaemonRuntime>, download_id: u64) {
         }
 
         // 3. Verify MD4 & Atomically Finalize if all bytes downloaded!
-        if snap.bitmap.completed_bytes() >= file_size && file_size > 0 {
+        if snap.ready_for_verification() && file_size > 0 {
             let mut all_ok = if snap.bitmap.chunk_count > 1 {
                 ed2k::verify_ed2k_hashset(file_size, &file_hash, &snap.ed2k_part_hashes)
             } else {
