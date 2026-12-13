@@ -1204,6 +1204,34 @@ fn test_local_listener_instance_lock_prevents_concurrent_bind() {
 }
 
 #[test]
+fn test_clear_completed_removes_snapshot_without_removing_payload() {
+    use crate::rmule::model::DownloadStatus;
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("legacy");
+    crate::rmule::emule::generate_sample_emule_dir(&legacy).unwrap();
+    let mut imported = crate::rmule::emule::import_emule_directory(&legacy, 1);
+    imported.downloads.truncate(1);
+    imported.downloads[0].status = DownloadStatus::Complete;
+    let config_dir = dir.path().join("config");
+    let cfg = crate::rmule::model::RMuleConfig {
+        temp_dir: dir.path().join("temp").display().to_string(),
+        ..Default::default()
+    };
+    crate::rmule::config::save_rmule_toml_atomic(&config_dir.join("rmule.toml"), &cfg).unwrap();
+    let mut state = super::server::DaemonState::new(config_dir.clone());
+    state.apply_imported(imported);
+    assert!(!state.save_all_rmdl().1);
+    let mut state = super::server::DaemonState::new(config_dir.clone());
+    assert_eq!(state.downloads.len(), 1);
+    let payload = dir.path().join(format!("{}.rmdl", crate::rmule::model::encode_hex_upper(&state.downloads[0].file_hash)));
+    std::fs::write(&payload, b"complete").unwrap();
+    state.downloads[0].source_met_path = Some(payload.clone());
+    assert_eq!(state.clear_completed_downloads(), (1, Vec::new()));
+    assert!(super::server::DaemonState::new(config_dir).downloads.is_empty());
+    assert_eq!(std::fs::read(payload).unwrap(), b"complete");
+}
+
+#[test]
 fn test_remote_rpc_redacts_passwords_and_blocks_host_paths() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let endpoint = tmp.path().join("redact_rmuled.sock");

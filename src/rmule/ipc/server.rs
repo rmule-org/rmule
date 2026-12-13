@@ -375,6 +375,30 @@ impl DaemonState {
         (msg, is_err)
     }
 
+    pub(super) fn clear_completed_downloads(&mut self) -> (usize, Vec<String>) {
+        let temp_dir = Path::new(&self.config.temp_dir);
+        let mut cleared = 0;
+        let mut errors = Vec::new();
+        self.downloads.retain(|dl| {
+            if dl.status != DownloadStatus::Complete {
+                return true;
+            }
+            let file_name = format!("{}.rmdl", encode_hex_upper(&dl.file_hash));
+            let path = temp_dir.join(file_name);
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    errors.push(format!("{}: {err}", path.display()));
+                    return true;
+                }
+            }
+            cleared += 1;
+            false
+        });
+        (cleared, errors)
+    }
+
     pub fn save_all_rmdl(&mut self) -> (String, bool) {
         if self.downloads.is_empty() {
             return ("No transfers to save as .rmdl.".to_string(), false);
@@ -2984,16 +3008,18 @@ fn dispatch_request(req: RpcRequest, rt: &Arc<DaemonRuntime>) -> RpcResponse {
         }
         RpcRequest::ClearCompletedDownloads => {
             let mut st = state_lock.lock().unwrap();
-            let before = st.downloads.len();
-            st.downloads.retain(|d| d.status != DownloadStatus::Complete);
-            let cleared = before.saturating_sub(st.downloads.len());
-            let msg = format!("Cleared {cleared} completed download(s) from list.");
-            if cleared > 0 {
+            let (cleared, errors) = st.clear_completed_downloads();
+            let mut msg = format!("Cleared {cleared} completed download(s) from list.");
+            let is_error = !errors.is_empty();
+            if is_error {
+                msg.push_str(&format!(" Could not remove snapshots: {}", errors.join(", ")));
+                st.push_log(LogLevel::Warning, "Transfers", msg.clone());
+            } else if cleared > 0 {
                 st.push_log(LogLevel::Info, "Transfers", msg.clone());
             }
             RpcResponse::State {
                 message: Some(msg),
-                is_error: false,
+                is_error,
                 snapshot: Box::new(st.snapshot()),
             }
         }
