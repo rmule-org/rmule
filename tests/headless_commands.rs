@@ -1,7 +1,7 @@
 use rmule::config::save_rmule_toml_atomic;
 use rmule::ipc::client::IpcClient;
 use rmule::ipc::protocol::{DaemonSnapshot, RpcRequest, RpcResponse};
-use rmule::model::RMuleConfig;
+use rmule::model::{RMuleConfig, SearchScope};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
@@ -479,10 +479,30 @@ fn read_ed2k_frame(stream: &mut std::net::TcpStream) -> std::io::Result<Vec<u8>>
     Ok(body)
 }
 
+fn ed2k_search_entry(hash: [u8; 16], len: u32) -> Vec<u8> {
+    let mut entry = hash.to_vec();
+    entry.extend_from_slice(&[0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
+    entry.extend_from_slice(&[0x02, 1, 0, 0x01, 11, 0]);
+    entry.extend_from_slice(b"fixture.bin");
+    entry.extend_from_slice(&[0x03, 1, 0, 0x02]);
+    entry.extend_from_slice(&len.to_le_bytes());
+    entry
+}
+
 #[test]
 fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
+    assert_ed2k_search_download(SearchScope::GlobalServers);
+}
+
+#[test]
+#[ignore = "manual loopback download test"]
+fn ed2k_local_server_search_downloads_file_from_loopback() {
+    assert_ed2k_search_download(SearchScope::LocalServer);
+}
+
+fn assert_ed2k_search_download(scope: SearchScope) {
     use rmule::ipc::protocol::DownloadAction;
-    use rmule::model::{ConnectionState, DownloadStatus, SearchScope};
+    use rmule::model::{ConnectionState, DownloadStatus};
     use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 
     let host = Ipv4Addr::LOCALHOST;
@@ -514,18 +534,15 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
     let udp_server = std::thread::spawn(move || {
         udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut req = [0u8; 512];
-        let (n, client) = udp.recv_from(&mut req).unwrap();
-        assert_eq!(req[..2], [0xe3, 0x98]);
-        assert!(req[..n].ends_with(b"fixture"));
-        let mut reply = vec![0xe3, 0x99];
-        reply.extend_from_slice(&hash);
-        reply.extend_from_slice(&[0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
-        reply.extend_from_slice(&[0x02, 1, 0, 0x01, 11, 0]);
-        reply.extend_from_slice(b"fixture.bin");
-        reply.extend_from_slice(&[0x03, 1, 0, 0x02]);
-        reply.extend_from_slice(&len.to_le_bytes());
-        udp.send_to(&reply, client).unwrap();
-        udp.send_to(&reply, client).unwrap();
+        if scope == SearchScope::GlobalServers {
+            let (n, client) = udp.recv_from(&mut req).unwrap();
+            assert_eq!(req[..2], [0xe3, 0x98]);
+            assert!(req[..n].ends_with(b"fixture"));
+            let mut reply = vec![0xe3, 0x99];
+            reply.extend(ed2k_search_entry(hash, len));
+            udp.send_to(&reply, client).unwrap();
+            udp.send_to(&reply, client).unwrap();
+        }
         let (n, client) = udp.recv_from(&mut req).unwrap();
         assert!(matches!(req[1], 0x9a | 0x94));
         assert_eq!(&req[2..18], &hash);
@@ -534,7 +551,9 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
         sources.extend_from_slice(&hash);
         sources.extend_from_slice(&[1, 127, 0, 0, 1]);
         sources.extend_from_slice(&upload_port.to_le_bytes());
-        udp.send_to(&sources, client).unwrap();
+        if scope == SearchScope::GlobalServers {
+            udp.send_to(&sources, client).unwrap();
+        }
     });
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -545,6 +564,14 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
         let mut login = ed2k_frame(0x40, &[127, 0, 0, 1, 0, 0, 0, 0]);
         login.extend(ed2k_frame(0x34, &[2, 0, 0, 0, 1, 0, 0, 0]));
         stream.write_all(&login).unwrap();
+        if scope == SearchScope::LocalServer {
+            let request = read_ed2k_frame(&mut stream).unwrap();
+            assert_eq!(request[0], 0x16);
+            assert!(request.ends_with(b"fixture"));
+            let mut results = 1u32.to_le_bytes().to_vec();
+            results.extend(ed2k_search_entry(hash, len));
+            stream.write_all(&ed2k_frame(0x33, &results)).unwrap();
+        }
         let ask = read_ed2k_frame(&mut stream).unwrap();
         assert_eq!(ask[0], 0x19);
         assert_eq!(&ask[1..17], &hash);
@@ -580,7 +607,7 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
 
     let started = downloader.call(RpcRequest::StartSearch {
         query: "fixture".into(),
-        scope: SearchScope::GlobalServers,
+        scope,
         file_type: "All".into(),
     });
     let search_id = started.searches[0].id;
@@ -592,11 +619,12 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
             assert_eq!(session.results.len(), 1);
             break session.results.into_iter().next().unwrap();
         }
-        assert!(Instant::now() < deadline, "global search did not finish");
+        assert!(Instant::now() < deadline, "{scope:?} search did not finish");
         std::thread::sleep(Duration::from_millis(40));
     };
     assert_eq!(result.file_hash, hash);
     assert_eq!(result.file_name, "fixture.bin");
+    assert_eq!(result.file_size, u64::from(len));
     downloader.call(RpcRequest::CloseSearch { search_id });
     let added = downloader.call(RpcRequest::StartDownloadFromSearch {
         file_name: result.file_name,
