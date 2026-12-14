@@ -27,8 +27,7 @@ fn format_remaining(dl: &DownloadItem) -> String {
     if rem == 0 {
         return "0 B".to_string();
     }
-    if dl.speed_bps > 0 {
-        let secs = rem / dl.speed_bps;
+    if let Some(secs) = rem.checked_div(dl.speed_bps) {
         let eta = if secs >= 3600 {
             format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
         } else if secs >= 60 {
@@ -1993,5 +1992,31 @@ impl RMuleApp {
                     .child(key),
             )
             .child(div().flex_1().min_w_0().truncate().child(val))
+    }
+}
+
+#[cfg(test)]
+mod eta_tests {
+    use super::format_remaining;
+    use crate::rmule::{emule::import_single_file, model::DownloadStatus};
+
+    #[test]
+    fn remaining_time_handles_zero_speed_active_and_completed_transfers() {
+        let dir = tempfile::tempdir().unwrap();
+        let links = dir.path().join("links.txt");
+        std::fs::write(
+            &links,
+            "ed2k://|file|example.bin|180|A448017AAF21D8525FC10AE87AA6729D|/",
+        )
+        .unwrap();
+        let mut download = import_single_file(&links, 1).downloads.pop().unwrap();
+
+        assert_eq!(format_remaining(&download), "180 B");
+        download.speed_bps = 2;
+        assert_eq!(format_remaining(&download), "180 B (1m30s)");
+        download.completed_bytes = 180;
+        assert_eq!(format_remaining(&download), "0 B");
+        download.status = DownloadStatus::Complete;
+        assert_eq!(format_remaining(&download), "Done");
     }
 }

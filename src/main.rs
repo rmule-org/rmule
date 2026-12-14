@@ -164,7 +164,7 @@ fn main() {
                         match cmd {
                             TrayCommand::OpenWindow => {
                                 let ipc = ipc_loop.clone();
-                                let _ = cx.update(|cx| {
+                                cx.update(|cx| {
                                     if let Some(win) = cx.windows().first().copied() {
                                         let _ =
                                             win.update(cx, |_, window, _| window.activate_window());
@@ -174,13 +174,13 @@ fn main() {
                                 });
                             }
                             TrayCommand::OnlyRmuled => {
-                                let _ = cx.update(|cx| cx.quit());
+                                cx.update(|cx| cx.quit());
                                 break;
                             }
                             TrayCommand::QuitAll => {
                                 let ipc = ipc_loop.clone();
                                 let _ = ipc.call(rmule::ipc::protocol::RpcRequest::Shutdown);
-                                let _ = cx.update(|cx| cx.quit());
+                                cx.update(|cx| cx.quit());
                                 break;
                             }
                         }
@@ -269,7 +269,7 @@ mod macos_shell {
         let ipc = DEFAULT_IPC.get().cloned().unwrap_or_default();
         ASYNC_APP.with(|cell| {
             if let Some(async_app) = cell.borrow().as_ref() {
-                let _ = async_app.update(|cx| {
+                async_app.update(|cx| {
                     if let Some(win) = cx.windows().first().copied() {
                         let _ = win.update(cx, |_, window, _| window.activate_window());
                     } else {
