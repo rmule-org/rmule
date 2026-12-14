@@ -112,6 +112,22 @@ cargo build --release --bin rmule
 cargo test --no-default-features
 ```
 
+This suite includes loopback eD2K search and download tests. To test a real eD2K
+server, choose a file with active sources and provide its expected file link.
+The test searches the configured server, downloads the matching result, and
+checks the completed file against the link. It uses a temporary profile and
+runs only when selected explicitly.
+
+```bash
+RMULE_LIVE_ED2K_SERVER='<IPv4>:<port>' \
+RMULE_LIVE_ED2K_QUERY='<search query>' \
+RMULE_LIVE_ED2K_LINK='ed2k://|file|<name>|<size>|<MD4>|/' \
+cargo test --locked --no-default-features --test headless_commands \
+  ed2k_live_local_server_search_downloads_file -- --ignored --exact --nocapture
+```
+
+Set `RMULE_LIVE_ED2K_TIMEOUT_SECS` to override the 120-second download timeout.
+
 ## Configuration, Ports & Directories
 
 - **Configuration (`rmule.toml`)**:

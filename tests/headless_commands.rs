@@ -1,7 +1,7 @@
 use rmule::config::save_rmule_toml_atomic;
 use rmule::ipc::client::IpcClient;
 use rmule::ipc::protocol::{DaemonSnapshot, RpcRequest, RpcResponse};
-use rmule::model::RMuleConfig;
+use rmule::model::{RMuleConfig, SearchScope};
 use serde_json::{Value, json};
 use std::io::Write;
 use std::path::PathBuf;
@@ -479,10 +479,173 @@ fn read_ed2k_frame(stream: &mut std::net::TcpStream) -> std::io::Result<Vec<u8>>
     Ok(body)
 }
 
+fn ed2k_search_entry(hash: [u8; 16], len: u32) -> Vec<u8> {
+    let mut entry = hash.to_vec();
+    entry.extend_from_slice(&[0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
+    entry.extend_from_slice(&[0x02, 1, 0, 0x01, 11, 0]);
+    entry.extend_from_slice(b"fixture.bin");
+    entry.extend_from_slice(&[0x03, 1, 0, 0x02]);
+    entry.extend_from_slice(&len.to_le_bytes());
+    entry
+}
+
 #[test]
 fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
+    assert_ed2k_search_download(SearchScope::GlobalServers);
+}
+
+#[test]
+fn ed2k_local_server_search_downloads_file_from_loopback() {
+    assert_ed2k_search_download(SearchScope::LocalServer);
+}
+
+#[test]
+#[ignore = "requires a real eD2K server and a seeded file"]
+fn ed2k_live_local_server_search_downloads_file() {
+    use rmule::ed2k::{Ed2kLink, compute_ed2k_hash_file, parse_ed2k_link};
+    use rmule::model::{ConnectionState, DownloadStatus};
+    use std::net::{Ipv4Addr, SocketAddrV4, TcpListener};
+
+    let server: SocketAddrV4 = std::env::var("RMULE_LIVE_ED2K_SERVER")
+        .expect("set RMULE_LIVE_ED2K_SERVER to a reachable IPv4:port")
+        .parse()
+        .expect("RMULE_LIVE_ED2K_SERVER must be an IPv4:port");
+    let query = std::env::var("RMULE_LIVE_ED2K_QUERY")
+        .expect("set RMULE_LIVE_ED2K_QUERY to a query that finds the seeded file");
+    let link = std::env::var("RMULE_LIVE_ED2K_LINK")
+        .expect("set RMULE_LIVE_ED2K_LINK to the expected file's eD2K link");
+    let Some(Ed2kLink::File { hash, size, .. }) = parse_ed2k_link(&link) else {
+        panic!("RMULE_LIVE_ED2K_LINK must be a file link");
+    };
+    let timeout = std::env::var("RMULE_LIVE_ED2K_TIMEOUT_SECS").map_or(120, |value| {
+        value.parse().expect("timeout must be in seconds")
+    });
+    assert!(timeout > 0 && size > 0 && !query.trim().is_empty());
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let upload_port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let mut daemon = Daemon::with_upload_port(upload_port);
+    let mut config = daemon.state().config;
+    config.connect_ed2k = true;
+    config.add_downloads_paused = false;
+    daemon.call(RpcRequest::UpdateConfig {
+        config: Box::new(config),
+    });
+    let added = daemon.call(RpcRequest::AddServer {
+        name: server.to_string(),
+        ip: *server.ip(),
+        port: server.port(),
+    });
+    let response = daemon
+        .client
+        .call(RpcRequest::ToggleConnectAll {
+            preferred_server_id: Some(added.servers[0].id),
+        })
+        .expect("connect to the real eD2K server");
+    match response {
+        RpcResponse::State {
+            snapshot,
+            is_error: false,
+            ..
+        } => {
+            assert_eq!(snapshot.ed2k_state, ConnectionState::Connected);
+        }
+        RpcResponse::State { message, .. } => {
+            panic!(
+                "could not log in to {server}: {}",
+                message.unwrap_or_default()
+            );
+        }
+        RpcResponse::Error { message } => panic!("could not log in to {server}: {message}"),
+        _ => panic!("unexpected RPC response while connecting to {server}"),
+    }
+
+    let started = daemon.call(RpcRequest::StartSearch {
+        query,
+        scope: SearchScope::LocalServer,
+        file_type: "All".into(),
+    });
+    let search_id = started.searches[0].id;
+    let search_start = Instant::now();
+    let selected = loop {
+        let state = daemon.state();
+        let search = state
+            .searches
+            .iter()
+            .find(|search| search.id == search_id)
+            .unwrap();
+        if !search.in_progress {
+            let expected = rmule::model::encode_hex_upper(&hash);
+            break search
+                .results
+                .iter()
+                .find(|entry| entry.file_hash == hash && entry.file_size == size)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "server {server} did not return {expected}: {}",
+                        search.status_text
+                    )
+                })
+                .clone();
+        }
+        assert!(
+            search_start.elapsed() < Duration::from_secs(15),
+            "search did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    eprintln!(
+        "Found {} ({} bytes, {} reported sources) on {server}",
+        selected.file_name, size, selected.sources
+    );
+    let added = daemon.call(RpcRequest::StartDownloadFromSearch {
+        file_name: selected.file_name,
+        file_size: selected.file_size,
+        file_hash: selected.file_hash,
+        file_type: selected.file_type,
+        sources: selected.sources,
+    });
+    let id = added.downloads[0].id;
+    let download_start = Instant::now();
+    let complete = loop {
+        let current = daemon.state();
+        let task = current.downloads.iter().find(|task| task.id == id).unwrap();
+        if task.status == DownloadStatus::Complete {
+            break current;
+        }
+        if let DownloadStatus::Error(error) = &task.status {
+            panic!("live download failed: {error}");
+        }
+        if download_start.elapsed() >= Duration::from_secs(timeout) {
+            let recent: Vec<_> = current
+                .logs
+                .iter()
+                .rev()
+                .take(6)
+                .map(|log| log.message.as_str())
+                .collect();
+            panic!(
+                "live download timed out after {timeout}s at {}/{} bytes ({:?}): {recent:?}",
+                task.completed_bytes, size, task.status
+            );
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    let share = complete
+        .shared_files
+        .iter()
+        .find(|file| file.file_hash == hash)
+        .unwrap();
+    let path = share.file_path.as_ref().unwrap();
+    let (actual_hash, _, actual_size) = compute_ed2k_hash_file(path).unwrap();
+    assert_eq!((actual_hash, actual_size), (hash, size));
+    daemon.stop();
+}
+
+fn assert_ed2k_search_download(scope: SearchScope) {
     use rmule::ipc::protocol::DownloadAction;
-    use rmule::model::{ConnectionState, DownloadStatus, SearchScope};
+    use rmule::model::{ConnectionState, DownloadStatus};
     use std::net::{Ipv4Addr, TcpListener, UdpSocket};
 
     let host = Ipv4Addr::LOCALHOST;
@@ -514,18 +677,15 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
     let udp_server = std::thread::spawn(move || {
         udp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         let mut req = [0u8; 512];
-        let (n, client) = udp.recv_from(&mut req).unwrap();
-        assert_eq!(req[..2], [0xe3, 0x98]);
-        assert!(req[..n].ends_with(b"fixture"));
-        let mut reply = vec![0xe3, 0x99];
-        reply.extend_from_slice(&hash);
-        reply.extend_from_slice(&[0, 0, 0, 0, 0, 0, 2, 0, 0, 0]);
-        reply.extend_from_slice(&[0x02, 1, 0, 0x01, 11, 0]);
-        reply.extend_from_slice(b"fixture.bin");
-        reply.extend_from_slice(&[0x03, 1, 0, 0x02]);
-        reply.extend_from_slice(&len.to_le_bytes());
-        udp.send_to(&reply, client).unwrap();
-        udp.send_to(&reply, client).unwrap();
+        if scope == SearchScope::GlobalServers {
+            let (n, client) = udp.recv_from(&mut req).unwrap();
+            assert_eq!(req[..2], [0xe3, 0x98]);
+            assert!(req[..n].ends_with(b"fixture"));
+            let mut reply = vec![0xe3, 0x99];
+            reply.extend(ed2k_search_entry(hash, len));
+            udp.send_to(&reply, client).unwrap();
+            udp.send_to(&reply, client).unwrap();
+        }
         let (n, client) = udp.recv_from(&mut req).unwrap();
         assert!(matches!(req[1], 0x9a | 0x94));
         assert_eq!(&req[2..18], &hash);
@@ -534,7 +694,9 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
         sources.extend_from_slice(&hash);
         sources.extend_from_slice(&[1, 127, 0, 0, 1]);
         sources.extend_from_slice(&upload_port.to_le_bytes());
-        udp.send_to(&sources, client).unwrap();
+        if scope == SearchScope::GlobalServers {
+            udp.send_to(&sources, client).unwrap();
+        }
     });
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -545,6 +707,14 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
         let mut login = ed2k_frame(0x40, &[127, 0, 0, 1, 0, 0, 0, 0]);
         login.extend(ed2k_frame(0x34, &[2, 0, 0, 0, 1, 0, 0, 0]));
         stream.write_all(&login).unwrap();
+        if scope == SearchScope::LocalServer {
+            let request = read_ed2k_frame(&mut stream).unwrap();
+            assert_eq!(request[0], 0x16);
+            assert!(request.ends_with(b"fixture"));
+            let mut results = 1u32.to_le_bytes().to_vec();
+            results.extend(ed2k_search_entry(hash, len));
+            stream.write_all(&ed2k_frame(0x33, &results)).unwrap();
+        }
         let ask = read_ed2k_frame(&mut stream).unwrap();
         assert_eq!(ask[0], 0x19);
         assert_eq!(&ask[1..17], &hash);
@@ -566,7 +736,9 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
     let mut downloader = Daemon::start();
     let mut config = downloader.state().config;
     config.connect_ed2k = true;
-    downloader.call(RpcRequest::UpdateConfig { config: Box::new(config) });
+    downloader.call(RpcRequest::UpdateConfig {
+        config: Box::new(config),
+    });
     let added = downloader.call(RpcRequest::AddServer {
         name: " ".into(),
         ip: host,
@@ -580,7 +752,7 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
 
     let started = downloader.call(RpcRequest::StartSearch {
         query: "fixture".into(),
-        scope: SearchScope::GlobalServers,
+        scope,
         file_type: "All".into(),
     });
     let search_id = started.searches[0].id;
@@ -592,11 +764,12 @@ fn ed2k_daemons_download_verify_and_share_a_file_from_loopback() {
             assert_eq!(session.results.len(), 1);
             break session.results.into_iter().next().unwrap();
         }
-        assert!(Instant::now() < deadline, "global search did not finish");
+        assert!(Instant::now() < deadline, "{scope:?} search did not finish");
         std::thread::sleep(Duration::from_millis(40));
     };
     assert_eq!(result.file_hash, hash);
     assert_eq!(result.file_name, "fixture.bin");
+    assert_eq!(result.file_size, u64::from(len));
     downloader.call(RpcRequest::CloseSearch { search_id });
     let added = downloader.call(RpcRequest::StartDownloadFromSearch {
         file_name: result.file_name,
@@ -752,7 +925,9 @@ fn disk_guard_leaves_downloads_paused_and_reports_the_failure() {
     config.min_free_disk_mb = 1_000_000_000_000;
     config.check_disk_space = true;
     config.add_downloads_paused = false;
-    daemon.call(RpcRequest::UpdateConfig { config: Box::new(config) });
+    daemon.call(RpcRequest::UpdateConfig {
+        config: Box::new(config),
+    });
 
     let response = daemon
         .client
